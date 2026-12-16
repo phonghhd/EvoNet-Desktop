@@ -115,19 +115,39 @@ jobs:
           echo "win_sign_arg=--config $winConf" >> $env:GITHUB_OUTPUT
           Write-Host "[*] Imported Windows Authenticode certificate thumbprint: $($cert.Thumbprint)"
 
+      - name: Configure Optional macOS Apple Signing Environment
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        env:
+          _APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          _APPLE_CERT_PWD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          _APPLE_SIGN_ID: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          _APPLE_ID: ${{ secrets.APPLE_ID }}
+          _APPLE_PWD: ${{ secrets.APPLE_PASSWORD }}
+          _APPLE_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "${_APPLE_CERT}" ]; then
+            {
+              echo "APPLE_CERTIFICATE<<EOF_APPLE_CERT"
+              printf '%s\n' "${_APPLE_CERT}"
+              echo "EOF_APPLE_CERT"
+              echo "APPLE_CERTIFICATE_PASSWORD=${_APPLE_CERT_PWD}"
+              echo "APPLE_SIGNING_IDENTITY=${_APPLE_SIGN_ID}"
+              echo "APPLE_ID=${_APPLE_ID}"
+              echo "APPLE_PASSWORD=${_APPLE_PWD}"
+              echo "APPLE_TEAM_ID=${_APPLE_TEAM}"
+            } >> "$GITHUB_ENV"
+            echo "[*] macOS Apple Developer signing & notarization ENABLED"
+          else
+            echo "[*] APPLE_CERTIFICATE not configured — building ad-hoc signed macOS .dmg & Minisign-signed .app.tar.gz"
+          fi
+
       - name: Build & Sign Tauri v2 Release Bundle
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # Optional macOS Apple Developer Signing & Notarization (eliminates Gatekeeper warning)
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || (inputs.publish_release == true && 'v0.1.0' || '') }}
           releaseName: "EvoNet Desktop ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }}"
@@ -142,10 +162,11 @@ jobs:
           includeUpdaterJson: ${{ steps.sign_cfg.outputs.has_tauri_key == 'true' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true) }}
           args: ${{ matrix.args }} ${{ steps.sign_cfg.outputs.extra_args }} ${{ steps.win_sign.outputs.win_sign_arg }}
 
-      - name: Enforce < 15 MB Installer Size Gate & Compute SHA-256 Checksums
+      - name: Enforce < 15 MB Native Installer Gate & Compute SHA-256 Checksums
         shell: bash
         run: |
-          MAX_BYTES=$((15 * 1024 * 1024))
+          MAX_NATIVE_BYTES=$((15 * 1024 * 1024))
+          MAX_APPIMAGE_BYTES=$((90 * 1024 * 1024))
           mkdir -p release-checksums
           OUT_SUM="release-checksums/SHA256SUMS-${{ matrix.target_label }}.txt"
           : > "${OUT_SUM}"
@@ -158,13 +179,19 @@ jobs:
             HASH=$(sha256sum "$f" 2>/dev/null | awk '{print $1}' || shasum -a 256 "$f" | awk '{print $1}')
             echo "${HASH}  ${FNAME}" >> "${OUT_SUM}"
             echo "Artifact: ${FNAME} -> ${MB} MB (sha256=${HASH:0:12}...)"
-            if [[ "$FNAME" == *.msi || "$FNAME" == *.exe || "$FNAME" == *.dmg || "$FNAME" == *.deb || "$FNAME" == *.AppImage ]]; then
-              if [ "$SIZE" -gt "$MAX_BYTES" ]; then
-                echo "ERROR: Installer exceeds 15 MB budget (${MB} MB > 15.00 MB)"
+            if [[ "$FNAME" == *.msi || "$FNAME" == *.exe || "$FNAME" == *.dmg || "$FNAME" == *.deb || "$FNAME" == *.rpm ]]; then
+              if [ "$SIZE" -gt "$MAX_NATIVE_BYTES" ]; then
+                echo "ERROR: Native installer exceeds 15 MB budget (${MB} MB > 15.00 MB)"
+                exit 1
+              fi
+            elif [[ "$FNAME" == *.AppImage ]]; then
+              # Self-contained AppImage embeds GTK3 + WebKitGTK runtime (~65 MB) + ~5.3 MB EvoNet binary
+              if [ "$SIZE" -gt "$MAX_APPIMAGE_BYTES" ]; then
+                echo "ERROR: AppImage bundle exceeds 90 MB ceiling (${MB} MB > 90.00 MB)"
                 exit 1
               fi
             fi
-          done < <(find src-tauri/target -type f \( -name "*.msi" -o -name "*.exe" -o -name "*.dmg" -o -name "*.deb" -o -name "*.AppImage" -o -name "*.tar.gz" -o -name "*.nsis.zip" -o -name "*.msi.zip" \) ! -path "*/debug/*" -print0)
+          done < <(find src-tauri/target -path "*/release/bundle/*" -type f \( -name "*.msi" -o -name "*.exe" -o -name "*.dmg" -o -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" -o -name "*.tar.gz" -o -name "*.nsis.zip" -o -name "*.msi.zip" \) ! -name "control.tar.gz" ! -name "data.tar.gz" -print0)
           if [ "$FOUND" -eq 0 ]; then
             echo "WARNING: No installer artifact found"
           fi
@@ -190,12 +217,17 @@ jobs:
       - name: Merge SHA256SUMS.txt & Atomically Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }}
         run: |
           sort -u all-checksums/SHA256SUMS-*.txt > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
-            gh release upload "${TAG_NAME}" SHA256SUMS.txt --clobber
-            gh release edit "${TAG_NAME}" --draft=false
+          if gh release view "${TAG_NAME}" --repo "${GH_REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" SHA256SUMS.txt --repo "${GH_REPO}" --clobber
+            gh release edit "${TAG_NAME}" --repo "${GH_REPO}" --draft=false
             echo "[*] Published release ${TAG_NAME} with SHA256SUMS.txt & signed latest.json (Portal auto-indexes within 5 min!)"
+          else
+            echo "ERROR: Draft release ${TAG_NAME} not found on ${GH_REPO}"
+            gh release list --repo "${GH_REPO}" --limit 5 || true
+            exit 1
           fi
