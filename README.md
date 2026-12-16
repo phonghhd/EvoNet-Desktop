@@ -1,10 +1,10 @@
 # 🚀 EvoNet Desktop
 
-**Ứng dụng AI Copilot đa nền tảng siêu nhẹ tối ưu sâu cho Tiếng Việt & Doanh nghiệp** — xây dựng bằng **Tauri v2 + Rust + Preact/TypeScript**, tích hợp khép kín với [**EvoNet-Studio Enterprise**](../EvoNet-Studio), [**EvoNet Portal**](../evonet-studio-portal) và framework **`vietnamese-ai v31.3.0`**.
+**Ứng dụng AI Copilot đa nền tảng siêu nhẹ tối ưu sâu cho Tiếng Việt & Doanh nghiệp** — xây dựng bằng **Tauri v2 + Rust + Preact/TypeScript**, tích hợp khép kín với framework **`vietnamese-ai v31.3.0`**.
 
 ---
 
-## ✨ Tính năng Cốt lõi (P0 – P3 Hoàn chỉnh)
+## ✨ Tính năng Cốt lõi
 
 ### 1. 💻 Chế độ Cá nhân (Miễn phí • 100% Offline)
 - **Đa động cơ suy luận cục bộ (Auto-HAL + Managed Sidecar)**: Tự nhận diện phần cứng (Apple Silicon M1–M4 / NVIDIA CUDA / AMD ROCm / CPU), kết nối **Ollama**, **Apple MLX**, hoặc khởi chạy/dừng tự động **`llama-server`** với file `.gguf` cục bộ (tự giải phóng RAM/VRAM sau 10 phút idle).
@@ -28,7 +28,7 @@
 ## 🛠️ Phát triển, Kiểm thử & Đóng gói
 
 ```bash
-# 1. Chạy toàn bộ bộ kiểm thử lõi Rust (19 unit + E2E mock tests)
+# 1. Chạy toàn bộ bộ kiểm thử lõi Rust
 cargo test --workspace
 
 # 2. Chạy kiểm thử hợp đồng toàn hệ sinh thái (Desktop + Studio + Portal)
@@ -38,7 +38,7 @@ bash scripts/verify_ecosystem_contract.sh
 cargo run -p evonet-dev-server   # Terminal 1 (:17420)
 npm run dev                      # Terminal 2 (http://127.0.0.1:1420)
 
-# 4. Đóng gói Tauri v2 Release (< 15 MB)
+# 4. Đóng gói Tauri v2 Release
 # Linux cần: sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
 npm run tauri build
 ```
