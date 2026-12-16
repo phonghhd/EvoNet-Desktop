@@ -1,0 +1,13 @@
+{
+  "schema": "evonet-desktop-mdm-v1",
+  "description": "Mẫu cấu hình triển khai hàng loạt (Windows GPO / Intune / macOS Jamf) cho Doanh nghiệp. Đặt tại C:\\ProgramData\\EvoNetDesktop\\policy.json (Windows) hoặc /Library/Application Support/EvoNetDesktop/policy.json (macOS).",
+  "enterprise_server_url": "https://ai.congty.vn",
+  "lock_server_url": true,
+  "default_mode": "enterprise",
+  "allow_personal_offline_mode": true,
+  "enforce_client_side_dlp_decree_13": true,
+  "remote_wipe_on_account_lock": true,
+  "default_global_shortcut": "Alt+Space",
+  "auto_update_endpoint": "https://ai.congty.vn/static/desktop-updates/latest.json",
+  "deep_link_onboarding_example": "evonet://connect?server=https://ai.congty.vn"
+}

@@ -1,0 +1,191 @@
+//! Tauri v2 Application Bootstrap: System Tray, Dual Windows (Main + Quick Bar),
+//! Global Hotkey, and `evonet://` 1-Click Deep Link Provisioning.
+
+mod commands;
+mod os_integration;
+
+use crate::commands::SharedCore;
+use crate::os_integration::{register_quickbar_shortcut, toggle_quickbar, QuickbarClipboardBackup};
+use evonet_core::{enterprise::parse_deep_link, types::AppMode, EvoNetCore};
+use std::sync::Arc;
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+    Emitter, Manager, WindowEvent,
+};
+use tauri_plugin_deep_link::DeepLinkExt;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let core: SharedCore = Arc::new(
+        EvoNetCore::new(None).expect("Failed to initialize EvoNetCore local storage & engines"),
+    );
+    let initial_shortcut = core.state_summary().shortcut;
+    let core_reaper = Arc::clone(&core);
+    let core_office = Arc::clone(&core);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(core)
+        .manage(QuickbarClipboardBackup::default())
+        .setup(move |app| {
+            // 0. Background idle reaper: auto-unload managed llama-server after 10 min idle to save RAM/battery
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                loop {
+                    interval.tick().await;
+                    let _ = core_reaper.sidecar.reap_if_idle(600);
+                }
+            });
+            // 0B. Wave 3: Local Secure Office Bridge (127.0.0.1:17425) for MS Word, Outlook & Zalo Work plugins
+            tauri::async_runtime::spawn(async move {
+                let _ = evonet_core::office_bridge::spawn_office_bridge_server(
+                    core_office,
+                    evonet_core::office_bridge::DEFAULT_OFFICE_BRIDGE_PORT,
+                )
+                .await;
+            });
+            // 1. System Tray Menu (Quick switch Personal <-> Enterprise & Quick Copilot)
+            let open_item = MenuItem::with_id(app, "open_main", "Mở EvoNet Desktop", true, None::<&str>)?;
+            let quick_item = MenuItem::with_id(
+                app,
+                "open_quick",
+                &format!("Quick Copilot ({})", initial_shortcut),
+                true,
+                None::<&str>,
+            )?;
+            let personal_item = MenuItem::with_id(app, "mode_personal", "💻 Chế độ Cá nhân (Offline)", true, None::<&str>)?;
+            let ent_item = MenuItem::with_id(app, "mode_enterprise", "🏢 Chế độ Doanh nghiệp (Studio)", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Thoát hoàn toàn", true, None::<&str>)?;
+
+            let tray_menu = Menu::with_items(
+                app,
+                &[&open_item, &quick_item, &personal_item, &ent_item, &quit_item],
+            )?;
+
+            let _tray = TrayIconBuilder::new()
+                .menu(&tray_menu)
+                .tooltip("EvoNet Desktop — Vietnamese AI Copilot")
+                .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                    "open_main" => {
+                        if let Some(w) = app_handle.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "open_quick" => toggle_quickbar(app_handle),
+                    "mode_personal" => {
+                        if let Some(c) = app_handle.try_state::<SharedCore>() {
+                            if let Ok(summary) = c.switch_mode(AppMode::Personal) {
+                                let _ = app_handle.emit("state:changed", summary);
+                            }
+                        }
+                    }
+                    "mode_enterprise" => {
+                        if let Some(c) = app_handle.try_state::<SharedCore>() {
+                            match c.switch_mode(AppMode::Enterprise) {
+                                Ok(summary) => {
+                                    let _ = app_handle.emit("state:changed", summary);
+                                }
+                                Err(_) => {
+                                    if let Some(w) = app_handle.get_webview_window("main") {
+                                        let _ = w.show();
+                                        let _ = w.set_focus();
+                                    }
+                                    let _ = app_handle.emit("enterprise:prompt_connect", serde_json::json!({}));
+                                }
+                            }
+                        }
+                    }
+                    "quit" => app_handle.exit(0),
+                    _ => {}
+                })
+                .build(app)?;
+
+            // 2. Register System-Wide Quick Copilot Shortcut
+            let _ = register_quickbar_shortcut(app.handle(), &initial_shortcut);
+
+            // 3. Register `evonet://` 1-Click IT Provisioning Deep Link Handler
+            let app_dl = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                for url in event.urls() {
+                    if let Ok(action) = parse_deep_link(url.as_str()) {
+                        if let Some(w) = app_dl.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                        let _ = app_dl.emit("deeplink:action", action);
+                    }
+                }
+            });
+
+            // 4. Keep resident in System Tray when user closes main window
+            if let Some(main_win) = app.get_webview_window("main") {
+                let win_clone = main_win.clone();
+                main_win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = win_clone.hide();
+                    }
+                });
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_app_state,
+            commands::switch_app_mode,
+            commands::select_enterprise_tenant,
+            commands::get_hardware_and_engines,
+            commands::list_sessions,
+            commands::create_session,
+            commands::delete_session,
+            commands::get_session_messages,
+            commands::send_chat_message,
+            commands::ingest_local_file,
+            commands::list_local_documents,
+            commands::delete_local_document,
+            commands::search_local_rag,
+            commands::get_embedding_status,
+            commands::list_prompts,
+            commands::save_personal_prompt,
+            commands::scan_dlp_preview,
+            commands::get_quick_presets,
+            commands::quickbar_apply_result,
+            commands::quickbar_toggle,
+            commands::quickbar_hide,
+            commands::update_global_shortcut,
+            commands::enterprise_connect_info,
+            commands::enterprise_login_password,
+            commands::enterprise_login_oidc,
+            commands::enterprise_get_bootstrap,
+            commands::enterprise_disconnect,
+            commands::enterprise_decide_mcp_approval,
+            commands::enterprise_list_artifacts,
+            commands::enterprise_sync_onnx_bundle,
+            commands::enterprise_download_gguf_model,
+            commands::sidecar_start_llama,
+            commands::sidecar_stop_llama,
+            commands::download_onnx_embedding_preset,
+            commands::solution_review_vn_contract,
+            commands::solution_extract_vn_document,
+            commands::submit_dpo_feedback,
+            commands::list_download_tasks,
+            commands::cancel_download_task,
+            commands::install_llama_server_sidecar,
+            commands::download_curated_gguf,
+            commands::get_ocr_capabilities,
+            commands::ocr_document_file,
+            commands::check_desktop_update,
+            commands::install_signed_update,
+            commands::get_office_bridge_status,
+            commands::rotate_office_bridge_token,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running EvoNet Desktop");
+}

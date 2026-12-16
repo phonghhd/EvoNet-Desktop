@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/evonet-core",
+    "crates/evonet-dev-server",
+]
+exclude = [
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["EvoNet AI <dev@evonet.vn>"]
+license = "MIT"
+repository = "https://github.com/phonghhd/evonet-desktop"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

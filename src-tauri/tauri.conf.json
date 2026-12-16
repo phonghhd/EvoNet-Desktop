@@ -1,0 +1,63 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "EvoNet Desktop",
+  "version": "0.1.0",
+  "identifier": "vn.evonet.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "macOSPrivateApi": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "EvoNet Desktop — Vietnamese AI Copilot",
+        "url": "index.html",
+        "width": 1240,
+        "height": 820,
+        "minWidth": 920,
+        "minHeight": 620,
+        "resizable": true,
+        "center": true
+      },
+      {
+        "label": "quickbar",
+        "title": "EvoNet Quick Copilot",
+        "url": "quickbar.html",
+        "width": 700,
+        "height": 440,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "center": true,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:*"
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["evonet"]
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": false,
+    "targets": "all",
+    "icon": [
+      "icons/icon.png"
+    ],
+    "category": "Productivity",
+    "shortDescription": "Siêu nhẹ (<15MB) AI Copilot tối ưu cho tiếng Việt & EvoNet-Studio Enterprise",
+    "longDescription": "EvoNet Desktop hỗ trợ 2 chế độ: Cá nhân 100% offline (Ollama/llama.cpp/Apple MLX + ONNX bge-m3 RAG PDF/Word/Excel + phím tắt toàn hệ thống) và Doanh nghiệp nối 1-Click vào EvoNet-Studio Enterprise (SSO, RAG phòng ban, MCP Tools, DLP Nghị định 13, DPO Flywheel)."
+  }
+}

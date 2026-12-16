@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "note": "On-demand sidecar runtime manifest keeping EvoNet Desktop core installer strictly < 15 MB. Update sha256 hashes from official verified releases before production release.",
+  "runtimes": {
+    "llama_cpp_server": {
+      "version": "b5000",
+      "targets": {
+        "macos-aarch64": {
+          "accelerator": "metal",
+          "binary_name": "llama-server",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/latest",
+          "estimated_mb": 18,
+          "sha256": "VERIFY_BEFORE_PRODUCTION_RELEASE"
+        },
+        "windows-x86_64-cpu": {
+          "accelerator": "avx2",
+          "binary_name": "llama-server.exe",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/latest",
+          "estimated_mb": 22,
+          "sha256": "VERIFY_BEFORE_PRODUCTION_RELEASE"
+        },
+        "windows-x86_64-cuda": {
+          "accelerator": "cuda",
+          "binary_name": "llama-server.exe",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/latest",
+          "estimated_mb": 48,
+          "sha256": "VERIFY_BEFORE_PRODUCTION_RELEASE"
+        },
+        "linux-x86_64": {
+          "accelerator": "vulkan_cpu",
+          "binary_name": "llama-server",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/latest",
+          "estimated_mb": 20,
+          "sha256": "VERIFY_BEFORE_PRODUCTION_RELEASE"
+        }
+      }
+    },
+    "onnx_runtime_shared": {
+      "version": "1.20.1",
+      "note": "Loaded dynamically by `evonet-core` when compiled with `--features onnx-dynamic` for CPU/CoreML/DirectML bge-m3 and multilingual-e5-small embeddings.",
+      "models": [
+        {
+          "id": "multilingual-e5-small-int8",
+          "repo_id": "Xenova/multilingual-e5-small",
+          "files": ["tokenizer.json", "onnx/model_int8.onnx"],
+          "dim": 384,
+          "size_mb": 129
+        },
+        {
+          "id": "bge-m3-int8",
+          "repo_id": "Xenova/bge-m3",
+          "files": ["tokenizer.json", "onnx/model_int8.onnx"],
+          "dim": 1024,
+          "size_mb": 558
+        }
+      ]
+    }
+  }
+}

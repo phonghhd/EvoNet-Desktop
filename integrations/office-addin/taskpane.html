@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>EvoNet Copilot — Word &amp; Outlook</title>
+  <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js" async></script>
+  <style>
+    :root { --bg:#0b1220; --card:#111c32; --border:#24324d; --text:#e2e8f0; --muted:#94a3b8; --accent:#7c3aed; --ok:#10b981; --warn:#f59e0b; --danger:#ef4444; }
+    * { box-sizing:border-box; }
+    body { margin:0; padding:12px; font-family:system-ui,-apple-system,'Segoe UI',sans-serif; background:var(--bg); color:var(--text); font-size:13px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:11px; margin-bottom:10px; }
+    h2 { margin:0 0 6px; font-size:14px; display:flex; align-items:center; justify-content:space-between; }
+    .muted { color:var(--muted); font-size:11.5px; }
+    .row { display:flex; gap:6px; flex-wrap:wrap; margin-top:6px; }
+    input, select, textarea { width:100%; background:#070d18; color:var(--text); border:1px solid var(--border); border-radius:7px; padding:7px 9px; font-family:inherit; font-size:12.5px; }
+    button { background:var(--accent); color:#fff; border:none; border-radius:7px; padding:7px 11px; font-weight:600; font-size:12px; cursor:pointer; }
+    button.sec { background:#1e293b; color:var(--text); border:1px solid var(--border); }
+    button.ok { background:var(--ok); color:#052e16; }
+    button:disabled { opacity:0.5; cursor:not-allowed; }
+    .chip { display:inline-block; padding:2px 8px; border-radius:99px; font-size:11px; background:#1e293b; border:1px solid var(--border); }
+    .chip.ok { border-color:var(--ok); color:#6ee7b7; }
+    .chip.warn { border-color:var(--warn); color:#fcd34d; }
+    .out { white-space:pre-wrap; background:#070d18; border:1px solid var(--border); border-radius:8px; padding:9px; margin-top:8px; max-height:240px; overflow:auto; font-size:12.5px; }
+    .alert { border-left:3px solid var(--warn); padding:6px 8px; margin-top:6px; background:rgba(245,158,11,0.08); border-radius:6px; font-size:12px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2><span>🛡️ EvoNet Copilot</span><span id="host-badge" class="chip">Office Bridge</span></h2>
+    <div id="health-line" class="muted">Đang kết nối EvoNet Desktop (127.0.0.1:17425)...</div>
+    <div class="row" style="margin-top:8px;">
+      <input id="bridge-token" type="password" placeholder="Dán X-EvoNet-Office-Token (từ EvoNet Desktop → Cài đặt)" />
+      <button id="btn-save-tok" class="sec">Lưu Token</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>⚡ Xử lý Văn bản Giữ nguyên Định dạng</h2>
+    <select id="preset-select">
+      <option value="hanh_chinh_nd30">📜 Chuẩn hóa Công văn / Tờ trình (Nghị định 30/2020/NĐ-CP)</option>
+      <option value="hop_dong_sua_dieu_khoan">⚖️ Sửa điều khoản Hợp đồng (BLDS 2015 / Luật TM 2005)</option>
+      <option value="email_chuyen_nghiep">✉️ Trau chuốt Email Outlook chuyên nghiệp</option>
+      <option value="tom_tat_bien_ban">📝 Tóm tắt Biên bản họp → Action Items</option>
+      <option value="dich_chuyen_nganh">🌐 Dịch Anh ↔ Việt chuyên ngành Pháp lý/Tài chính</option>
+      <option value="kiem_tra_nd13">🛡️ Quét &amp; Che PII theo Nghị định 13/2023/NĐ-CP</option>
+    </select>
+    <textarea id="src-text" rows="5" style="margin-top:8px;" placeholder="Bấm 'Đọc vùng chọn' trong Word/Outlook hoặc dán đoạn văn bản..."></textarea>
+    <div class="row">
+      <button id="btn-read" class="sec">📥 Đọc vùng chọn</button>
+      <button id="btn-run">✨ Xử lý với EvoNet</button>
+      <button id="btn-legal" class="sec">⚖️ Soi rủi ro HĐ</button>
+    </div>
+  </div>
+
+  <div class="card" id="result-card" style="display:none;">
+    <h2><span>✅ Kết quả</span><span id="meta-chip" class="chip ok">Giữ định dạng</span></h2>
+    <div id="result-out" class="out"></div>
+    <div id="alerts-box"></div>
+    <div class="row">
+      <button id="btn-apply" class="ok">📝 Chèn / Thay thế (Giữ định dạng Word/Outlook)</button>
+      <button id="btn-copy" class="sec">📋 Sao chép</button>
+    </div>
+  </div>
+
+  <script src="/addin/taskpane.js"></script>
+</body>
+</html>

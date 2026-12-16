@@ -1,0 +1,192 @@
+name: Build, Sign & Release EvoNet Desktop (< 15MB Gate)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish signed GitHub Release & Tauri latest.json manifest (connected to EvoNet Portal)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  core-and-ui-tests:
+    name: Core Rust Tests & Preact TypeCheck/Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run evonet-core & evonet-dev-server tests
+        run: cargo test --workspace
+      - name: Typecheck, build Preact Zero-CDN bundle & enforce < 500 KB raw UI budget
+        run: |
+          npm ci
+          npm run build
+          TOTAL_BYTES=$(find dist/assets -type f \( -name "*.js" -o -name "*.css" \) -exec stat -c%s {} + | awk '{s+=$1} END {print s+0}')
+          echo "Frontend raw assets: ${TOTAL_BYTES} bytes"
+          if [ "${TOTAL_BYTES}" -gt 512000 ]; then
+            echo "ERROR: Frontend bundle exceeded 500 KB raw budget"
+            exit 1
+          fi
+
+  build-installers:
+    name: Cross-Platform Signed Tauri v2 Release (${{ matrix.platform }})
+    needs: core-and-ui-tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            target_label: linux-x86_64
+            args: ""
+          - platform: macos-latest
+            target_label: darwin-aarch64
+            args: "--target aarch64-apple-darwin"
+          - platform: macos-latest
+            target_label: darwin-x86_64
+            args: "--target x86_64-apple-darwin"
+          - platform: windows-latest
+            target_label: windows-x86_64
+            args: ""
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target_label == 'darwin-x86_64' && 'x86_64-apple-darwin' || (matrix.target_label == 'darwin-aarch64' && 'aarch64-apple-darwin' || '') }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Linux Tauri v2 system libraries
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Resolve signed vs unsigned Tauri config
+        id: sign_cfg
+        shell: bash
+        env:
+          HAS_TAURI_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [ "${HAS_TAURI_KEY}" = "true" ]; then
+            echo "extra_args=--config src-tauri/tauri.updater.conf.json" >> "$GITHUB_OUTPUT"
+            echo "[*] Tauri Auto-Updater signing ENABLED (tauri.updater.conf.json)"
+          else
+            echo "extra_args=" >> "$GITHUB_OUTPUT"
+            echo "[*] TAURI_SIGNING_PRIVATE_KEY not configured — building unsigned verification artifact"
+          fi
+
+      - name: Import Windows Authenticode Certificate (Optional — eliminates SmartScreen warning)
+        id: win_sign
+        if: matrix.platform == 'windows-latest' && secrets.WINDOWS_CERTIFICATE != ''
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $certPath = "$env:RUNNER_TEMP\evonet-codesign.pfx"
+          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $pwd = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
+          $cert = Import-PfxCertificate -FilePath $certPath -CertStoreLocation Cert:\CurrentUser\My -Password $pwd
+          $winConf = "$env:RUNNER_TEMP\tauri.win-sign.conf.json"
+          @{ bundle = @{ windows = @{ certificateThumbprint = $cert.Thumbprint; digestAlgorithm = "sha256"; timestampUrl = "http://timestamp.digicert.com" } } } | ConvertTo-Json -Depth 4 | Set-Content -Path $winConf -Encoding UTF8
+          echo "win_sign_arg=--config $winConf" >> $env:GITHUB_OUTPUT
+          Write-Host "[*] Imported Windows Authenticode certificate thumbprint: $($cert.Thumbprint)"
+
+      - name: Build & Sign Tauri v2 Release Bundle
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Optional macOS Apple Developer Signing & Notarization (eliminates Gatekeeper warning)
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          releaseName: "EvoNet Desktop ${{ github.ref_name }}"
+          releaseBody: |
+            ## EvoNet Desktop — Vietnamese AI Copilot (< 15MB)
+            - **Cá nhân (100% Offline)**: Managed `llama-server` + danh mục GGUF Tiếng Việt + ONNX `bge-m3` Hybrid RAG + OCR PDF Scan/Hóa đơn + Phím tắt toàn hệ thống.
+            - **Doanh nghiệp (EvoNet-Studio Enterprise)**: 1-Click OIDC SSO, E2EE Hậu lượng tử **NIST FIPS 203 (ML-KEM-768) + FIPS 204 (ML-DSA-65)**, DLP Nghị định 13/2023/NĐ-CP & DPO Flywheel.
+            - **Auto-Updater ký số**: Tương thích trực tiếp với `https://evonet-studio-portal.founder-27e.workers.dev/api/desktop/update/{{target}}/{{current_version}}`.
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish_release) }}
+          args: ${{ matrix.args }} ${{ steps.sign_cfg.outputs.extra_args }} ${{ steps.win_sign.outputs.win_sign_arg }}
+
+      - name: Enforce < 15 MB Installer Size Gate & Compute SHA-256 Checksums
+        shell: bash
+        run: |
+          MAX_BYTES=$((15 * 1024 * 1024))
+          mkdir -p release-checksums
+          OUT_SUM="release-checksums/SHA256SUMS-${{ matrix.target_label }}.txt"
+          : > "${OUT_SUM}"
+          FOUND=0
+          for f in $(find src-tauri/target -type f \( -name "*.msi" -o -name "*.exe" -o -name "*.dmg" -o -name "*.deb" -o -name "*.AppImage" -o -name "*.tar.gz" -o -name "*.nsis.zip" \) ! -path "*/debug/*"); do
+            FOUND=1
+            SIZE=$(stat -c%s "$f" 2>/dev/null || stat -f%z "$f")
+            MB=$(awk "BEGIN {printf \"%.2f\", $SIZE/1048576}")
+            FNAME="$(basename "$f")"
+            HASH=$(sha256sum "$f" 2>/dev/null | awk '{print $1}' || shasum -a 256 "$f" | awk '{print $1}')
+            echo "${HASH}  ${FNAME}" >> "${OUT_SUM}"
+            echo "Artifact: ${FNAME} -> ${MB} MB (sha256=${HASH:0:12}...)"
+            if [[ "$FNAME" == *.msi || "$FNAME" == *.exe || "$FNAME" == *.dmg || "$FNAME" == *.deb || "$FNAME" == *.AppImage ]]; then
+              if [ "$SIZE" -gt "$MAX_BYTES" ]; then
+                echo "ERROR: Installer exceeds 15 MB budget (${MB} MB > 15.00 MB)"
+                exit 1
+              fi
+            fi
+          done
+          if [ "$FOUND" -eq 0 ]; then
+            echo "WARNING: No installer artifact found"
+          fi
+          cat "${OUT_SUM}"
+
+      - name: Upload Platform Checksums Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksums-${{ matrix.target_label }}
+          path: release-checksums/SHA256SUMS-*.txt
+
+  publish-checksums:
+    name: Merge SHA256SUMS.txt & Publish Release (Synced to EvoNet Portal)
+    needs: build-installers
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: checksums-*
+          path: all-checksums
+          merge-multiple: true
+      - name: Merge & Upload SHA256SUMS.txt to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }}
+        run: |
+          sort -u all-checksums/SHA256SUMS-*.txt > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" SHA256SUMS.txt --clobber
+            echo "[*] Uploaded SHA256SUMS.txt to release ${TAG_NAME} (Portal /api/desktop/releases will auto-index & PQC-sign!)"
+          fi

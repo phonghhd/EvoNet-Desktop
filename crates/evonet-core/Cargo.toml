@@ -1,0 +1,51 @@
+[package]
+name = "evonet-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core pure-Rust engine for EvoNet Desktop: Dual-Profile SQLite Hybrid RAG, Vietnamese NLP/Parsers, Decree 13 DLP, Local LLM HAL, and EvoNet-Studio Enterprise 1-Click Client."
+
+[features]
+default = []
+# Dynamic-loaded ONNX Runtime (keeps core desktop installer < 15MB; loads libonnxruntime on demand)
+onnx-dynamic = ["dep:ort", "dep:tokenizers"]
+# Native OS Keychain storage (Windows Credential Manager / macOS Keychain / Linux Secret Service)
+os-keychain = ["dep:keyring"]
+
+[dependencies]
+aes-gcm = "0.10"
+base64 = "0.22"
+calamine = "0.40"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+fips203 = "0.4"
+fips204 = "0.4"
+futures-util = "0.3"
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+keyring = { version = "3", optional = true }
+lopdf = "0.34"
+ort = { version = "2.0.0-rc.9", default-features = false, features = ["load-dynamic", "ndarray"], optional = true }
+quick-xml = "0.37"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "multipart", "rustls-tls-native-roots"] }
+rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sysinfo = "0.33"
+thiserror = "2"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "process", "sync"] }
+unicode-normalization = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"
