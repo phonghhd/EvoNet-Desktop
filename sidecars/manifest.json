@@ -1,37 +1,37 @@
 {
   "schema_version": 1,
-  "note": "On-demand sidecar runtime manifest keeping EvoNet Desktop core installer strictly < 15 MB. Update sha256 hashes from official verified releases before production release.",
+  "note": "On-demand sidecar runtime manifest keeping EvoNet Desktop core installer strictly < 15 MB. Verified dynamically via streaming SHA-256 and optional Enterprise PQC ML-DSA-65 signature.",
   "runtimes": {
     "llama_cpp_server": {
-      "version": "b5000",
+      "version": "b5145",
       "targets": {
         "macos-aarch64": {
           "accelerator": "metal",
           "binary_name": "llama-server",
-          "url": "https://github.com/ggml-org/llama.cpp/releases/latest",
-          "estimated_mb": 18,
-          "sha256": "VERIFY_BEFORE_PRODUCTION_RELEASE"
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b5145/llama-b5145-bin-macos-arm64.zip",
+          "estimated_mb": 24,
+          "sha256": null
         },
-        "windows-x86_64-cpu": {
+        "macos-x86_64": {
+          "accelerator": "cpu_edge",
+          "binary_name": "llama-server",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b5145/llama-b5145-bin-macos-x64.zip",
+          "estimated_mb": 22,
+          "sha256": null
+        },
+        "windows-x86_64": {
           "accelerator": "avx2",
           "binary_name": "llama-server.exe",
-          "url": "https://github.com/ggml-org/llama.cpp/releases/latest",
-          "estimated_mb": 22,
-          "sha256": "VERIFY_BEFORE_PRODUCTION_RELEASE"
-        },
-        "windows-x86_64-cuda": {
-          "accelerator": "cuda",
-          "binary_name": "llama-server.exe",
-          "url": "https://github.com/ggml-org/llama.cpp/releases/latest",
-          "estimated_mb": 48,
-          "sha256": "VERIFY_BEFORE_PRODUCTION_RELEASE"
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b5145/llama-b5145-bin-win-avx2-x64.zip",
+          "estimated_mb": 28,
+          "sha256": null
         },
         "linux-x86_64": {
-          "accelerator": "vulkan_cpu",
+          "accelerator": "avx2_openmp",
           "binary_name": "llama-server",
-          "url": "https://github.com/ggml-org/llama.cpp/releases/latest",
-          "estimated_mb": 20,
-          "sha256": "VERIFY_BEFORE_PRODUCTION_RELEASE"
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b5145/llama-b5145-bin-ubuntu-x64.zip",
+          "estimated_mb": 26,
+          "sha256": null
         }
       }
     },

@@ -72,9 +72,7 @@ export function App() {
   const [newPromptContent, setNewPromptContent] = useState("");
   const [shortcutInput, setShortcutInput] = useState("Alt+Space");
   const [shortcutCheck, setShortcutCheck] = useState<ShortcutCheckResult | null>(null);
-  const [dlpSandboxText, setDlpSandboxText] = useState(
-    "Anh Nguyễn Văn An, CCCD 001092012345, SĐT 0912345678, STK: 1903456789012, email an@congty.vn"
-  );
+  const [dlpSandboxText, setDlpSandboxText] = useState("");
   const [dlpSandboxRes, setDlpSandboxRes] = useState<DlpScanResult | null>(null);
   const [studioArtifacts, setStudioArtifacts] = useState<StudioArtifactsPayload | null>(null);
   const [artifactBusyId, setArtifactBusyId] = useState<string | null>(null);
@@ -107,6 +105,8 @@ export function App() {
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<{ downloaded: number; total?: number | null; stage?: string } | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [officeBridge, setOfficeBridge] = useState<OfficeBridgeStatus | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
@@ -124,6 +124,37 @@ export function App() {
   function notify(msg: string) {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 4500);
+  }
+
+  async function runSilentUpdateCheck() {
+    try {
+      const info = await bridge.checkDesktopUpdate();
+      setUpdateInfo(info);
+      if (info.update_available) {
+        setUpdateBannerDismissed(false);
+      }
+    } catch {
+      // Offline / unreachable: fail quietly in background
+    }
+  }
+
+  async function handleInstallUpdate() {
+    setUpdateInstalling(true);
+    setUpdateProgress({ downloaded: 0, total: null, stage: "downloading" });
+    try {
+      const res = await bridge.installSignedUpdate((p) => {
+        setUpdateProgress(p);
+      }, true);
+      notify(res.message);
+      if (!res.updated) {
+        setUpdateProgress(null);
+      }
+    } catch (e) {
+      setUpdateProgress(null);
+      notify(e instanceof Error ? e.message : String(e));
+    } finally {
+      setUpdateInstalling(false);
+    }
   }
 
   async function refreshAll() {
@@ -164,8 +195,23 @@ export function App() {
 
   useEffect(() => {
     void refreshAll();
-    if (!isTauriRuntime()) return;
-    let cleanup: Array<() => void> = [];
+    const initialUpdateTimer = setTimeout(() => {
+      void runSilentUpdateCheck();
+    }, 3000);
+    const periodicUpdateTimer = setInterval(() => {
+      void runSilentUpdateCheck();
+    }, 6 * 60 * 60 * 1000);
+
+    if (!isTauriRuntime()) {
+      return () => {
+        clearTimeout(initialUpdateTimer);
+        clearInterval(periodicUpdateTimer);
+      };
+    }
+    let cleanup: Array<() => void> = [
+      () => clearTimeout(initialUpdateTimer),
+      () => clearInterval(periodicUpdateTimer),
+    ];
     (async () => {
       const { listen } = await import("@tauri-apps/api/event");
       cleanup.push(
@@ -637,6 +683,59 @@ export function App() {
           </button>
         </header>
 
+        {/* IN-PLACE AUTO-UPDATE BANNER (Public Portal & Internal Enterprise LAN Mirror) */}
+        {updateInfo?.update_available && !updateBannerDismissed && (
+          <div
+            style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 14px;background:rgba(16,185,129,0.12);border-bottom:1px solid rgba(16,185,129,0.35);font-size:12.5px;"
+          >
+            <span class="chip chip-ok">
+              🔔 Có bản mới v{updateInfo.latest_version}
+            </span>
+            <span class="chip chip-violet">
+              {updateInfo.source === "enterprise_mirror"
+                ? "🏢 Mirror Nội bộ LAN"
+                : "🌐 EvoNet Portal"}
+            </span>
+            {updateInfo.pqc_verified && (
+              <span class="chip chip-ok">🛡️ PQC ML-DSA-65 ✓</span>
+            )}
+            <span style="color:var(--text-muted);flex:1;min-width:180px;">
+              {updateInstalling
+                ? updateProgress?.stage === "installing"
+                  ? "Đang xác minh chữ ký số & vá tại chỗ, chuẩn bị khởi động lại..."
+                  : updateProgress?.total
+                    ? `Đang tải bản vá ký số: ${Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))}% (${(updateProgress.downloaded / 1048576).toFixed(1)} / ${(updateProgress.total / 1048576).toFixed(1)} MB)`
+                    : `Đang tải bản vá ký số (${((updateProgress?.downloaded || 0) / 1048576).toFixed(1)} MB)...`
+                : `Đang chạy v${updateInfo.current_version} — hỗ trợ cập nhật tại chỗ không cần tải lại bộ cài.`}
+            </span>
+            {isTauriRuntime() ? (
+              <button
+                class="btn btn-sm btn-ok"
+                disabled={updateInstalling}
+                onClick={() => void handleInstallUpdate()}
+              >
+                {updateInstalling
+                  ? "⏳ Đang cập nhật..."
+                  : `⬆️ Cập nhật v${updateInfo.latest_version} & Khởi động lại`}
+              </button>
+            ) : (
+              <button
+                class="btn btn-sm btn-primary"
+                onClick={() => setTab("settings")}
+              >
+                Xem chi tiết bản mới
+              </button>
+            )}
+            <button
+              class="icon-btn-xs"
+              title="Ẩn thông báo này"
+              onClick={() => setUpdateBannerDismissed(true)}
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
         {/* TAB 1: CHAT COPILOT */}
         {tab === "chat" && (
           <>
@@ -1082,16 +1181,6 @@ export function App() {
                   >
                     {legalBusy ? "Đang rà soát..." : "⚖️ Rà soát Hợp đồng ngay"}
                   </button>
-                  <button
-                    class="btn btn-sm"
-                    onClick={() =>
-                      setLegalText(
-                        "HỢP ĐỒNG CUNG CẤP DỊCH VỤ PHẦN MỀM\nĐiều 5: Bên vi phạm chịu mức phạt vi phạm 15% tổng giá trị hợp đồng.\nĐiều 6: Bên A có quyền đơn phương chấm dứt hợp đồng bất kỳ lúc nào mà không cần báo trước. Hợp đồng tự động gia hạn thêm 12 tháng."
-                      )
-                    }
-                  >
-                    📝 Nạp mẫu thử
-                  </button>
                 </div>
 
                 {legalResult && (
@@ -1205,16 +1294,6 @@ export function App() {
                     }}
                   >
                     {extractBusy ? "Đang bóc tách..." : "🧾 Bóc tách Dữ liệu"}
-                  </button>
-                  <button
-                    class="btn btn-sm"
-                    onClick={() =>
-                      setExtractText(
-                        "HÓA ĐƠN GIÁ TRỊ GIA TĂNG\nKý hiệu: 1C26TAA\nSố hóa đơn: 00001234\nNgày 15 tháng 12 năm 2026\nĐơn vị bán hàng: Công ty TNHH EvoNet Việt Nam\nMã số thuế: 0109876543\nTên đơn vị mua: Công ty CP ABC\nMST: 0312345678\nCộng tiền hàng: 10.000.000 VNĐ\nThuế suất GTGT: 10%\nTiền thuế GTGT: 1.000.000 VNĐ\nTổng cộng tiền thanh toán: 11.000.000 VNĐ"
-                      )
-                    }
-                  >
-                    📝 Nạp hóa đơn mẫu
                   </button>
                   {extractResult && (
                     <button
@@ -1763,14 +1842,16 @@ export function App() {
                   class="textarea"
                   style="width:100%;margin-bottom:8px;"
                   rows={3}
+                  placeholder="Nhập hoặc dán văn bản cần kiểm tra nhận diện CCCD, SĐT, Email, Số tài khoản, MST theo Nghị định 13..."
                   value={dlpSandboxText}
                   onInput={(e) => setDlpSandboxText((e.target as HTMLTextAreaElement).value)}
                 />
                 <button
                   class="btn btn-primary"
+                  disabled={!dlpSandboxText.trim()}
                   onClick={async () => setDlpSandboxRes(await bridge.scanDlpPreview(dlpSandboxText, false))}
                 >
-                  Chạy quét PII thử nghiệm
+                  Chạy quét PII
                 </button>
                 {dlpSandboxRes && (
                   <div class="card" style="margin-top:10px;padding:11px;">
@@ -1856,22 +1937,33 @@ export function App() {
                     <button
                       class="btn btn-ok"
                       disabled={updateInstalling}
-                      onClick={async () => {
-                        setUpdateInstalling(true);
-                        try {
-                          const res = await bridge.installSignedUpdate();
-                          notify(res.message);
-                        } catch (e) {
-                          notify(e instanceof Error ? e.message : String(e));
-                        } finally {
-                          setUpdateInstalling(false);
-                        }
-                      }}
+                      onClick={() => void handleInstallUpdate()}
                     >
-                      {updateInstalling ? "Đang tải & xác minh chữ ký..." : `⬇️ Cài đặt v${updateInfo.latest_version}`}
+                      {updateInstalling
+                        ? updateProgress?.stage === "installing"
+                          ? "Đang vá tại chỗ & khởi động lại..."
+                          : updateProgress?.total
+                            ? `Đang tải ${Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))}%...`
+                            : "Đang tải & xác minh chữ ký..."
+                        : `⬆️ Cập nhật tại chỗ v${updateInfo.latest_version} & Khởi động lại`}
                     </button>
                   )}
                 </div>
+                {updateInstalling && updateProgress && (
+                  <div style="margin-top:8px;">
+                    <div style="height:6px;border-radius:4px;background:rgba(148,163,184,0.2);overflow:hidden;">
+                      <div
+                        style={`height:100%;background:var(--ok);transition:width 0.2s;width:${
+                          updateProgress.stage === "installing"
+                            ? 100
+                            : updateProgress.total
+                              ? Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))
+                              : 30
+                        }%;`}
+                      />
+                    </div>
+                  </div>
+                )}
                 {updateInfo && (
                   <div class="card" style="margin-top:10px;padding:10px;font-size:12px;display:flex;flex-direction:column;gap:5px;">
                     <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
@@ -1941,6 +2033,7 @@ export function App() {
             setBootstrap(boot);
             setShowConnectModal(false);
             await refreshAll();
+            void runSilentUpdateCheck();
             notify(`✓ Đã kết nối 1-Click vào ${boot.organization} (${boot.tenants.length} kho RAG phòng ban)`);
           }}
         />

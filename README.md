@@ -31,8 +31,8 @@
 # 1. Chạy toàn bộ bộ kiểm thử lõi Rust
 cargo test --workspace
 
-# 2. Chạy kiểm thử hợp đồng toàn hệ sinh thái (Desktop + Studio + Portal)
-bash scripts/verify_ecosystem_contract.sh
+# 2. Chạy kiểm tra build, dung lượng UI (< 500KB) & vệ sinh bảo mật public repo
+bash scripts/verify_desktop.sh
 
 # 3. Xem trước Giao diện trên Trình duyệt (không cần cài WebKitGTK)
 cargo run -p evonet-dev-server   # Terminal 1 (:17420)
@@ -40,5 +40,14 @@ npm run dev                      # Terminal 2 (http://127.0.0.1:1420)
 
 # 4. Đóng gói Tauri v2 Release
 # Linux cần: sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
-npm run tauri build
+npm run tauri:build
 ```
+
+## 🔄 Cập nhật Tự động Không cần Tải lại (In-Place Auto-Updater)
+
+- **Người dùng Cá nhân (Public)**: Ứng dụng tự kiểm tra bản mới ký số Minisign + hậu lượng tử **PQC ML-DSA-65** từ EvoNet Portal, hiện thanh thông báo trên cùng và bấm **1 nút "Cập nhật ngay & Khởi động lại"** để vá tại chỗ.
+- **Doanh nghiệp Nội bộ (On-Premise / LAN)**: Quản trị viên chỉ cần bấm **"Đồng bộ bản cập nhật Desktop về Mirror Nội bộ"** trong `EvoNet-Studio Enterprise → 💻 EvoNet Desktop`. Toàn bộ máy tính nhân viên trong mạng LAN sẽ tự nhận thông báo cập nhật từ máy chủ nội bộ (`/api/desktop/updates/latest.json`) và tự nâng cấp tại chỗ không cần Internet hay tải lại bộ cài.
+
+## 📄 Giấy phép (License)
+
+Phát hành theo giấy phép mã nguồn mở **[MIT License](./LICENSE)** — Copyright (c) 2026 Phong / EvoNet.

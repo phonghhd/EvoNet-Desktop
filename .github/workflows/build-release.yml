@@ -84,21 +84,28 @@ jobs:
           HAS_TAURI_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           if [ "${HAS_TAURI_KEY}" = "true" ]; then
+            echo "has_tauri_key=true" >> "$GITHUB_OUTPUT"
             echo "extra_args=--config src-tauri/tauri.updater.conf.json" >> "$GITHUB_OUTPUT"
             echo "[*] Tauri Auto-Updater signing ENABLED (tauri.updater.conf.json)"
           else
+            echo "has_tauri_key=false" >> "$GITHUB_OUTPUT"
             echo "extra_args=" >> "$GITHUB_OUTPUT"
             echo "[*] TAURI_SIGNING_PRIVATE_KEY not configured — building unsigned verification artifact"
           fi
 
       - name: Import Windows Authenticode Certificate (Optional — eliminates SmartScreen warning)
         id: win_sign
-        if: matrix.platform == 'windows-latest' && secrets.WINDOWS_CERTIFICATE != ''
+        if: matrix.platform == 'windows-latest'
         shell: pwsh
         env:
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
+          if ([string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE)) {
+            echo "win_sign_arg=" >> $env:GITHUB_OUTPUT
+            Write-Host "[*] WINDOWS_CERTIFICATE not configured — skipping optional Windows Authenticode signing"
+            exit 0
+          }
           $certPath = "$env:RUNNER_TEMP\evonet-codesign.pfx"
           [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
           $pwd = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
@@ -122,16 +129,17 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
-          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
-          releaseName: "EvoNet Desktop ${{ github.ref_name }}"
+          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || (inputs.publish_release == true && 'v0.1.0' || '') }}
+          releaseName: "EvoNet Desktop ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }}"
           releaseBody: |
             ## EvoNet Desktop — Vietnamese AI Copilot (< 15MB)
             - **Cá nhân (100% Offline)**: Managed `llama-server` + danh mục GGUF Tiếng Việt + ONNX `bge-m3` Hybrid RAG + OCR PDF Scan/Hóa đơn + Phím tắt toàn hệ thống.
             - **Doanh nghiệp (EvoNet-Studio Enterprise)**: 1-Click OIDC SSO, E2EE Hậu lượng tử **NIST FIPS 203 (ML-KEM-768) + FIPS 204 (ML-DSA-65)**, DLP Nghị định 13/2023/NĐ-CP & DPO Flywheel.
-            - **Auto-Updater ký số**: Tương thích trực tiếp với `https://evonet-studio-portal.founder-27e.workers.dev/api/desktop/update/{{target}}/{{current_version}}`.
+            - **Auto-Updater ký số**: Tương thích trực tiếp với `https://evonet-studio-portal.founder-27e.workers.dev/api/desktop/update/{{target}}/{{current_version}}` và Mirror LAN nội bộ trên EvoNet-Studio Enterprise.
+          # Stay Draft during 4-platform matrix uploads; published atomically in `publish-checksums` once ALL 4 platforms & latest.json succeed!
           releaseDraft: true
           prerelease: false
-          includeUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish_release) }}
+          includeUpdaterJson: ${{ steps.sign_cfg.outputs.has_tauri_key == 'true' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true) }}
           args: ${{ matrix.args }} ${{ steps.sign_cfg.outputs.extra_args }} ${{ steps.win_sign.outputs.win_sign_arg }}
 
       - name: Enforce < 15 MB Installer Size Gate & Compute SHA-256 Checksums
@@ -142,7 +150,7 @@ jobs:
           OUT_SUM="release-checksums/SHA256SUMS-${{ matrix.target_label }}.txt"
           : > "${OUT_SUM}"
           FOUND=0
-          for f in $(find src-tauri/target -type f \( -name "*.msi" -o -name "*.exe" -o -name "*.dmg" -o -name "*.deb" -o -name "*.AppImage" -o -name "*.tar.gz" -o -name "*.nsis.zip" \) ! -path "*/debug/*"); do
+          while IFS= read -r -d '' f; do
             FOUND=1
             SIZE=$(stat -c%s "$f" 2>/dev/null || stat -f%z "$f")
             MB=$(awk "BEGIN {printf \"%.2f\", $SIZE/1048576}")
@@ -156,7 +164,7 @@ jobs:
                 exit 1
               fi
             fi
-          done
+          done < <(find src-tauri/target -type f \( -name "*.msi" -o -name "*.exe" -o -name "*.dmg" -o -name "*.deb" -o -name "*.AppImage" -o -name "*.tar.gz" -o -name "*.nsis.zip" -o -name "*.msi.zip" \) ! -path "*/debug/*" -print0)
           if [ "$FOUND" -eq 0 ]; then
             echo "WARNING: No installer artifact found"
           fi
@@ -171,7 +179,7 @@ jobs:
   publish-checksums:
     name: Merge SHA256SUMS.txt & Publish Release (Synced to EvoNet Portal)
     needs: build-installers
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -179,7 +187,7 @@ jobs:
           pattern: checksums-*
           path: all-checksums
           merge-multiple: true
-      - name: Merge & Upload SHA256SUMS.txt to GitHub Release
+      - name: Merge SHA256SUMS.txt & Atomically Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }}
@@ -188,5 +196,6 @@ jobs:
           cat SHA256SUMS.txt
           if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" SHA256SUMS.txt --clobber
-            echo "[*] Uploaded SHA256SUMS.txt to release ${TAG_NAME} (Portal /api/desktop/releases will auto-index & PQC-sign!)"
+            gh release edit "${TAG_NAME}" --draft=false
+            echo "[*] Published release ${TAG_NAME} with SHA256SUMS.txt & signed latest.json (Portal auto-indexes within 5 min!)"
           fi

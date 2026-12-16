@@ -523,27 +523,61 @@ pub async fn check_desktop_update(
 }
 
 #[tauri::command]
-pub async fn install_signed_update(app: AppHandle) -> Result<serde_json::Value, String> {
+pub async fn install_signed_update(
+    app: AppHandle,
+    core: State<'_, SharedCore>,
+    auto_restart: Option<bool>,
+) -> Result<serde_json::Value, String> {
     use tauri_plugin_updater::UpdaterExt;
-    let updater = app.updater().map_err(|e| {
+
+    // Build dynamic updater endpoints: prioritize corporate LAN mirror when connected in Enterprise mode,
+    // then fall back to official EvoNet Portal. Both strictly enforce the embedded Minisign verify-only pubkey!
+    let mut endpoints: Vec<tauri::Url> = Vec::new();
+    let mut source_label = "EvoNet Portal";
+    if core.current_mode() == AppMode::Enterprise {
+        if let Some(ent_url) = core.enterprise.server_url().filter(|s| !s.trim().is_empty()) {
+            let mirror = format!("{}/api/desktop/updates/latest.json", ent_url.trim_end_matches('/'));
+            if let Ok(parsed) = tauri::Url::parse(&mirror) {
+                endpoints.push(parsed);
+                source_label = "Mirror Nội bộ EvoNet-Studio Enterprise";
+            }
+        }
+    }
+    if let Ok(portal_ep) = tauri::Url::parse(
+        "https://evonet-studio-portal.founder-27e.workers.dev/api/desktop/update/{{target}}/{{current_version}}",
+    ) {
+        endpoints.push(portal_ep);
+    }
+
+    let updater = if endpoints.is_empty() {
+        app.updater()
+    } else {
+        app.updater_builder()
+            .endpoints(endpoints)
+            .and_then(|b| b.build())
+    }
+    .map_err(|e| {
         format!(
-            "Bản build cục bộ này chưa nhúng khóa ký Auto-Updater (dùng `npm run tauri:build:signed` cho bản phát hành thương mại): {}",
+            "Bản build cục bộ này chưa nhúng khóa ký Auto-Updater (dùng bản phát hành ký số chính thức hoặc `npm run tauri:build:signed`): {}",
             e
         )
     })?;
+
     let Some(update) = updater
         .check()
         .await
-        .map_err(|e| format!("Không kiểm tra được bản cập nhật ký số từ Portal: {}", e))?
+        .map_err(|e| format!("Không kiểm tra được bản cập nhật ký số từ {}: {}", source_label, e))?
     else {
         return Ok(serde_json::json!({
             "updated": false,
+            "restarting": false,
             "message": "EvoNet Desktop đã ở phiên bản mới nhất."
         }));
     };
 
     let version = update.version.clone();
     let app_emit = app.clone();
+    let app_install = app.clone();
     let mut downloaded = 0u64;
     update
         .download_and_install(
@@ -553,19 +587,44 @@ pub async fn install_signed_update(app: AppHandle) -> Result<serde_json::Value, 
                     "updater:progress",
                     serde_json::json!({
                         "downloaded": downloaded,
-                        "total": content_len
+                        "total": content_len,
+                        "stage": "downloading"
                     }),
                 );
             },
-            || {},
+            move || {
+                let _ = app_install.emit(
+                    "updater:progress",
+                    serde_json::json!({
+                        "downloaded": 100,
+                        "total": 100,
+                        "stage": "installing"
+                    }),
+                );
+            },
         )
         .await
         .map_err(|e| format!("Cập nhật ký số thất bại (đã hủy để bảo vệ toàn vẹn): {}", e))?;
 
+    let should_restart = auto_restart.unwrap_or(true);
+    if should_restart {
+        let app_restart = app.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+            app_restart.restart();
+        });
+    }
+
     Ok(serde_json::json!({
         "updated": true,
+        "restarting": should_restart,
         "version": version,
-        "message": format!("Đã xác minh chữ ký số và cài đặt EvoNet Desktop v{}. Hãy khởi động lại ứng dụng.", version)
+        "source": source_label,
+        "message": if should_restart {
+            format!("✓ Đã xác minh chữ ký số & vá tại chỗ lên EvoNet Desktop v{}. Ứng dụng đang tự khởi động lại...", version)
+        } else {
+            format!("✓ Đã xác minh chữ ký số & cài đặt EvoNet Desktop v{}. Hãy khởi động lại ứng dụng.", version)
+        }
     }))
 }
 

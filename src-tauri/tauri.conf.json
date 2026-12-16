@@ -54,7 +54,11 @@
     "createUpdaterArtifacts": false,
     "targets": "all",
     "icon": [
-      "icons/icon.png"
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
     ],
     "category": "Productivity",
     "shortDescription": "Siêu nhẹ (<15MB) AI Copilot tối ưu cho tiếng Việt & EvoNet-Studio Enterprise",

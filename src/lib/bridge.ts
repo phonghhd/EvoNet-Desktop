@@ -558,17 +558,18 @@ export const bridge = {
   },
 
   async installSignedUpdate(
-    onProgress?: (p: { downloaded: number; total?: number | null }) => void
-  ): Promise<{ updated: boolean; version?: string; message: string }> {
+    onProgress?: (p: { downloaded: number; total?: number | null; stage?: string }) => void,
+    autoRestart = true
+  ): Promise<{ updated: boolean; restarting?: boolean; version?: string; source?: string; message: string }> {
     if (!isTauriRuntime()) {
       throw new Error("Tự động cập nhật ký số chỉ chạy trong ứng dụng EvoNet Desktop (Tauri).");
     }
     const { listen } = await import("@tauri-apps/api/event");
-    const unlisten = await listen<{ downloaded: number; total?: number | null }>("updater:progress", (e) => {
+    const unlisten = await listen<{ downloaded: number; total?: number | null; stage?: string }>("updater:progress", (e) => {
       if (e.payload && onProgress) onProgress(e.payload);
     });
     try {
-      return await tauriInvoke("install_signed_update");
+      return await tauriInvoke("install_signed_update", { autoRestart });
     } finally {
       unlisten();
     }

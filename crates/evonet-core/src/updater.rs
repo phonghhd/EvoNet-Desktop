@@ -82,40 +82,69 @@ pub async fn check_desktop_update(
                         let plat = body.get("platforms").and_then(|p| p.get(&target));
                         let update_available =
                             plat.is_some() && compare_semver(latest_ver, &current) > 0;
-                        return UpdateCheckResult {
-                            current_version: current,
-                            latest_version: latest_ver.to_string(),
-                            update_available,
-                            source: if update_available {
-                                "enterprise_mirror".to_string()
-                            } else {
-                                "up_to_date".to_string()
-                            },
-                            target,
-                            notes: body
-                                .get("notes")
+                        let mut mirror_pqc_ok = false;
+                        if let (Some(sig_val), Some(pub_val)) = (
+                            body.get("pqc_manifest_signature"),
+                            body.get("pqc_signing_public_key"),
+                        ) {
+                            let ed_pub = pub_val
+                                .get("ed25519_pub")
+                                .or_else(|| pub_val.get("ed25519_public_key_hex"))
                                 .and_then(|v| v.as_str())
-                                .unwrap_or("Bản cập nhật nội bộ từ EvoNet-Studio Enterprise.")
-                                .to_string(),
-                            pub_date: body
-                                .get("pub_date")
+                                .unwrap_or("");
+                            let ml_pub = pub_val
+                                .get("mldsa65_pub")
+                                .or_else(|| pub_val.get("mldsa65_public_key_b64"))
                                 .and_then(|v| v.as_str())
-                                .map(|s| s.to_string()),
-                            download_url: plat
-                                .and_then(|p| p.get("url"))
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string()),
-                            signature: plat
-                                .and_then(|p| p.get("signature"))
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string()),
-                            sha256: plat
-                                .and_then(|p| p.get("sha256"))
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string()),
-                            pqc_verified: false,
-                            signing_ready,
-                        };
+                                .unwrap_or("");
+                            if !ed_pub.is_empty() && !ml_pub.is_empty() {
+                                if let Ok(env) =
+                                    serde_json::from_value::<PqcHybridEnvelope>(sig_val.clone())
+                                {
+                                    if verify_pqc_hybrid_envelope(&env, ed_pub, ml_pub, "artifact")
+                                        .is_ok()
+                                    {
+                                        mirror_pqc_ok = true;
+                                    }
+                                }
+                            }
+                        }
+                        if plat.is_some() {
+                            return UpdateCheckResult {
+                                current_version: current,
+                                latest_version: latest_ver.to_string(),
+                                update_available,
+                                source: if update_available {
+                                    "enterprise_mirror".to_string()
+                                } else {
+                                    "up_to_date".to_string()
+                                },
+                                target,
+                                notes: body
+                                    .get("notes")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Bản cập nhật nội bộ từ EvoNet-Studio Enterprise.")
+                                    .to_string(),
+                                pub_date: body
+                                    .get("pub_date")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string()),
+                                download_url: plat
+                                    .and_then(|p| p.get("url"))
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string()),
+                                signature: plat
+                                    .and_then(|p| p.get("signature"))
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string()),
+                                sha256: plat
+                                    .and_then(|p| p.get("sha256"))
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string()),
+                                pqc_verified: mirror_pqc_ok,
+                                signing_ready,
+                            };
+                        }
                     }
                 }
             }
@@ -141,11 +170,13 @@ pub async fn check_desktop_update(
                     rel_json.get("pqc_signing_public_key"),
                 ) {
                     let ed_pub = pub_val
-                        .get("ed25519_public_key_hex")
+                        .get("ed25519_pub")
+                        .or_else(|| pub_val.get("ed25519_public_key_hex"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     let ml_pub = pub_val
-                        .get("mldsa65_public_key_b64")
+                        .get("mldsa65_pub")
+                        .or_else(|| pub_val.get("mldsa65_public_key_b64"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     let ml_fp = pub_val

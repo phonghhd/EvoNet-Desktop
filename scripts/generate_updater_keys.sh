@@ -11,7 +11,8 @@ set -euo pipefail
 #
 # Usage:
 #   bash scripts/generate_updater_keys.sh
-#   bash scripts/generate_updater_keys.sh --force --password "MatKhauManhCuaBan"
+#   bash scripts/generate_updater_keys.sh --force                  # Interactive passphrase prompt (recommended)
+#   EVONET_KEY_PASS=... bash scripts/generate_updater_keys.sh --force --password "$EVONET_KEY_PASS"
 # ==============================================================================
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
