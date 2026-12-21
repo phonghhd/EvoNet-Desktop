@@ -553,6 +553,56 @@ export const bridge = {
         });
   },
 
+  visionAnalyzeDocument(
+    path: string,
+    autoDeskew = true,
+    maskVisualPii = false
+  ): Promise<Record<string, unknown>> {
+    return isTauriRuntime()
+      ? tauriInvoke("vision_analyze_document", { path, autoDeskew, maskVisualPii })
+      : httpJson("/api/vision/analyze", {
+          method: "POST",
+          body: JSON.stringify({ path, auto_deskew: autoDeskew, mask_visual_pii: maskVisualPii }),
+        });
+  },
+
+  visionRedactImagePii(
+    path: string,
+    opts?: {
+      maskFaces?: boolean;
+      maskStamps?: boolean;
+      maskSignatures?: boolean;
+      maskQr?: boolean;
+      method?: "pixelate" | "gaussian" | "box";
+    }
+  ): Promise<Record<string, unknown>> {
+    const maskFaces = opts?.maskFaces ?? true;
+    const maskStamps = opts?.maskStamps ?? true;
+    const maskSignatures = opts?.maskSignatures ?? true;
+    const maskQr = opts?.maskQr ?? false;
+    const method = opts?.method ?? "pixelate";
+    return isTauriRuntime()
+      ? tauriInvoke("vision_redact_image_pii", {
+          path,
+          maskFaces,
+          maskStamps,
+          maskSignatures,
+          maskQr,
+          method,
+        })
+      : httpJson("/api/vision/redact-pii", {
+          method: "POST",
+          body: JSON.stringify({
+            path,
+            mask_faces: maskFaces,
+            mask_stamps: maskStamps,
+            mask_signatures: maskSignatures,
+            mask_qr: maskQr,
+            method,
+          }),
+        });
+  },
+
   checkDesktopUpdate(): Promise<UpdateCheckResult> {
     return isTauriRuntime() ? tauriInvoke("check_desktop_update") : httpJson("/api/updater/check");
   },

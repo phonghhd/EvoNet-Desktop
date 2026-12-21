@@ -162,6 +162,7 @@ pub fn llama_server_binary_spec_for_host(hw: &HardwareProfile) -> LlamaServerBin
 #[derive(Debug, Clone, Default)]
 pub struct DownloadVerifyPolicy {
     pub expected_sha256: Option<String>,
+    pub require_sha256: bool,
     pub pqc_signature: Option<PqcHybridEnvelope>,
     pub expected_ed25519_pub_hex: Option<String>,
     pub expected_mldsa65_pub_b64: Option<String>,
@@ -516,12 +517,41 @@ impl DownloadManager {
             progress_tx,
         );
 
-        let expected_sha = policy
+        let policy_sha = policy
             .expected_sha256
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .or(header_sha256);
+            .filter(|s| !s.is_empty());
+
+        if policy.require_sha256 && policy_sha.is_none() {
+            let _ = fs::remove_file(&part_path);
+            let msg = format!(
+                "Chính sách bảo mật yêu cầu mã SHA-256 tin cậy (không chấp nhận tải không kiểm toàn vẹn) cho '{}'.",
+                label
+            );
+            self.emit_failure(dl_id, item_id, kind, label, downloaded, total_bytes, &msg, progress_tx);
+            return Err(msg);
+        }
+
+        // If both policy expected_sha256 and HTTP X-EvoNet-Sha256 are present, verify they agree
+        if let (Some(ref exp), Some(ref hdr)) = (&policy_sha, &header_sha256) {
+            if !exp.eq_ignore_ascii_case(hdr) {
+                let _ = fs::remove_file(&part_path);
+                let msg = format!(
+                    "Header X-EvoNet-Sha256 không khớp SHA-256 tin cậy cho '{}' (đã xóa tệp).",
+                    label
+                );
+                self.emit_failure(dl_id, item_id, kind, label, downloaded, total_bytes, &msg, progress_tx);
+                return Err(msg);
+            }
+        }
+
+        // Only trust header_sha256 when caller did NOT require an out-of-band SHA-256
+        let expected_sha = if policy.require_sha256 {
+            policy_sha
+        } else {
+            policy_sha.or(header_sha256)
+        };
 
         let sha256_verified = if let Some(ref exp) = expected_sha {
             if !exp.eq_ignore_ascii_case(&actual_sha256) {
@@ -734,7 +764,9 @@ fn is_llama_runtime_asset(fname: &str, binary_name: &str) -> bool {
         || low.ends_with(".metal")
 }
 
-/// Pure-Rust ZIP extractor for `llama-server` + companion runtime shared libraries (blocks Zip-Slip).
+const MAX_SIDECAR_EXTRACT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Pure-Rust ZIP extractor for `llama-server` + companion runtime shared libraries (blocks Zip-Slip & zip bombs).
 pub fn extract_llama_server_from_zip(
     zip_path: &Path,
     dest_bin_dir: &Path,
@@ -745,8 +777,9 @@ pub fn extract_llama_server_from_zip(
         .map_err(|e| format!("Gói ZIP llama-server bị hỏng hoặc không hợp lệ: {}", e))?;
 
     let mut found_bin: Option<PathBuf> = None;
+    let mut total_extracted: u64 = 0;
     for i in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(i)
             .map_err(|e| format!("Lỗi đọc mục ZIP #{}: {}", i, e))?;
         if entry.is_dir() {
@@ -763,8 +796,19 @@ pub fn extract_llama_server_from_zip(
         let target = dest_bin_dir.join(&safe_fname);
         let mut out = File::create(&target)
             .map_err(|e| format!("Không ghi được tệp '{}': {}", safe_fname, e))?;
-        std::io::copy(&mut entry, &mut out)
+        let remaining = MAX_SIDECAR_EXTRACT_BYTES.saturating_sub(total_extracted);
+        let mut limited = entry.take(remaining.saturating_add(1));
+        let copied = std::io::copy(&mut limited, &mut out)
             .map_err(|e| format!("Lỗi giải nén '{}': {}", safe_fname, e))?;
+        total_extracted = total_extracted.saturating_add(copied);
+        if total_extracted > MAX_SIDECAR_EXTRACT_BYTES {
+            drop(out);
+            let _ = fs::remove_file(&target);
+            return Err(format!(
+                "Gói ZIP llama-server vượt quá giới hạn giải nén an toàn ({} MB).",
+                MAX_SIDECAR_EXTRACT_BYTES / (1024 * 1024)
+            ));
+        }
 
         #[cfg(unix)]
         {
@@ -795,10 +839,46 @@ fn extract_llama_server_from_targz(
     dest_bin_dir: &Path,
     binary_name: &str,
 ) -> Result<PathBuf, String> {
+    // Pre-inspect archive listing BEFORE extracting to block Tar-Slip, symlinks/hardlinks & tar bombs!
+    let list_out = std::process::Command::new("tar")
+        .args(["-tvzf"])
+        .arg(targz_path)
+        .output()
+        .map_err(|e| format!("Không gọi được lệnh tar để kiểm tra gói: {}", e))?;
+    if !list_out.status.success() {
+        return Err("Kiểm tra cấu trúc gói .tar.gz thất bại.".to_string());
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    let mut total_size: u64 = 0;
+    for line in listing.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let first_char = trimmed.chars().next().unwrap_or('?');
+        if first_char == 'l' || first_char == 'h' || first_char == 'b' || first_char == 'c' || first_char == 'p' {
+            return Err(format!("Từ chối tệp đặc biệt/symlink nguy hiểm trong .tar.gz: {}", trimmed));
+        }
+        // Standard `tar -tvzf` columns: perms owner/group size date time path
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() >= 6 {
+            if let Ok(sz) = cols[2].parse::<u64>() {
+                total_size = total_size.saturating_add(sz);
+                if total_size > MAX_SIDECAR_EXTRACT_BYTES {
+                    return Err("Gói .tar.gz vượt quá giới hạn dung lượng giải nén an toàn (256 MB).".to_string());
+                }
+            }
+            let member_path = cols[5..].join(" ");
+            if member_path.contains("..") || member_path.starts_with('/') || member_path.contains('\\') {
+                return Err(format!("Từ chối đường dẫn nguy hiểm (Tar-Slip) trong .tar.gz: {}", member_path));
+            }
+        }
+    }
+
     let stage = dest_bin_dir.join(format!(".extract_{}", Uuid::new_v4().simple()));
     fs::create_dir_all(&stage).map_err(|e| format!("Không tạo được thư mục tạm giải nén: {}", e))?;
     let status = std::process::Command::new("tar")
-        .args(["-xzf"])
+        .args(["--no-same-owner", "--no-same-permissions", "-xzf"])
         .arg(targz_path)
         .arg("-C")
         .arg(&stage)
@@ -815,17 +895,24 @@ fn extract_llama_server_from_targz(
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.is_dir() {
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
                     stack.push(p);
-                } else if p.is_file() {
+                } else if meta.is_file() {
                     if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                        if is_llama_runtime_asset(fname, binary_name) {
+                        if is_safe_archive_member(fname).is_some() && is_llama_runtime_asset(fname, binary_name) {
                             let target = dest_bin_dir.join(fname);
                             let _ = fs::copy(&p, &target);
                             #[cfg(unix)]
-                            if fname.eq_ignore_ascii_case(binary_name) {
+                            {
                                 use std::os::unix::fs::PermissionsExt;
-                                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
+                                let mode = if fname.eq_ignore_ascii_case(binary_name) { 0o755 } else { 0o644 };
+                                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode));
                             }
                             if fname.eq_ignore_ascii_case(binary_name) {
                                 found_bin = Some(target);
@@ -901,6 +988,7 @@ mod tests {
                 &dest_ok,
                 &DownloadVerifyPolicy {
                     expected_sha256: Some(actual_sha.clone()),
+                    require_sha256: true,
                     pqc_signature: Some(env.clone()),
                     expected_ed25519_pub_hex: Some(ed_pub.clone()),
                     expected_mldsa65_pub_b64: Some(ml_pub.clone()),

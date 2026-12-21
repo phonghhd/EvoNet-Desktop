@@ -513,6 +513,44 @@ pub async fn ocr_document_file(
 }
 
 #[tauri::command]
+pub async fn vision_analyze_document(
+    core: State<'_, SharedCore>,
+    path: String,
+    auto_deskew: Option<bool>,
+    mask_visual_pii: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    core.vision_analyze_document(
+        &PathBuf::from(path),
+        auto_deskew.unwrap_or(true),
+        mask_visual_pii.unwrap_or(false),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn vision_redact_image_pii(
+    core: State<'_, SharedCore>,
+    path: String,
+    mask_faces: Option<bool>,
+    mask_stamps: Option<bool>,
+    mask_signatures: Option<bool>,
+    mask_qr: Option<bool>,
+    method: Option<String>,
+) -> Result<serde_json::Value, String> {
+    core.vision_redact_image_pii(
+        &PathBuf::from(path),
+        mask_faces.unwrap_or(true),
+        mask_stamps.unwrap_or(true),
+        mask_signatures.unwrap_or(true),
+        mask_qr.unwrap_or(false),
+        method.as_deref().unwrap_or("pixelate"),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn check_desktop_update(
     app: AppHandle,
     core: State<'_, SharedCore>,

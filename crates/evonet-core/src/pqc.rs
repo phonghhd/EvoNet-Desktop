@@ -453,6 +453,11 @@ impl HybridKemKeypair {
             .map_err(|e| PqcError::Crypto(e.to_string()))?;
 
         let ss_x25519 = self.x25519_sk.diffie_hellman(&X25519PublicKey::from(eph_x_raw));
+        if !ss_x25519.was_contributory() {
+            return Err(PqcError::Verification(
+                "Rejected non-contributory low-order X25519 ephemeral public key".to_string(),
+            ));
+        }
         let ct = ml_kem_768::CipherText::try_from_bytes(kem_ct_raw)
             .map_err(|e| PqcError::Crypto(format!("Malformed ML-KEM-768 ct: {}", e)))?;
         let ss_mlkem = self
@@ -538,6 +543,11 @@ pub fn pqc_seal_bytes(
     let eph_sk = X25519StaticSecret::from(*eph_seed);
     let eph_pk_raw = X25519PublicKey::from(&eph_sk).to_bytes();
     let ss_x25519 = eph_sk.diffie_hellman(&X25519PublicKey::from(rec_x_raw));
+    if !ss_x25519.was_contributory() {
+        return Err(PqcError::Crypto(
+            "Rejected non-contributory low-order recipient X25519 public key".to_string(),
+        ));
+    }
 
     let ek = ml_kem_768::EncapsKey::try_from_bytes(rec_ml_raw)
         .map_err(|e| PqcError::Crypto(format!("Malformed ML-KEM-768 pubkey: {}", e)))?;
@@ -639,6 +649,15 @@ impl LocalVaultCipher {
                     key: k,
                 });
             }
+        }
+
+        // Fail-closed: if evonet.db ALREADY exists on disk, NEVER silently generate a brand-new DEK
+        // (doing so when OS Keychain is temporarily locked would permanently destroy access to encrypted user data!).
+        if profile_dir.join("evonet.db").is_file() {
+            return Err(PqcError::Crypto(format!(
+                "Existing encrypted vault database detected for '{}' but vault DEK could not be loaded from OS Keychain or keyfile. Unlock Keychain instead of overwriting the vault key.",
+                profile_id
+            )));
         }
 
         let mut fresh = Zeroizing::new([0u8; 32]);

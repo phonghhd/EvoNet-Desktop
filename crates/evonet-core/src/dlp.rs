@@ -5,10 +5,17 @@
 //! correction leaves the employee's laptop.
 
 use crate::types::{DlpCustomRule, DlpMatchItem, DlpPolicy, DlpScanResult};
-use crate::vn_text::normalize_nfc;
 use regex::Regex;
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
+use unicode_normalization::UnicodeNormalization;
+
+fn normalize_for_dlp(raw: &str) -> String {
+    // NFKC collapses fullwidth/homoglyph digits & letters; strip zero-width/invisible evasion chars!
+    raw.nfkc()
+        .filter(|c| !matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00AD}' | '\u{2060}' | '\u{180E}'))
+        .collect()
+}
 
 fn action_rank(act: &str) -> u8 {
     match act.to_ascii_lowercase().as_str() {
@@ -35,9 +42,9 @@ fn builtin_patterns() -> &'static BuiltinPatterns {
     static PATS: OnceLock<BuiltinPatterns> = OnceLock::new();
     PATS.get_or_init(|| {
         let vn_upper = "A-ZÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚÝĂĐĨŨƠƯẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỴỶỸ";
-        let vn_lower = "a-zàáâãèéêìíòóôõùúýăđĩũơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứỪửữựỳỵỷỹ";
+        let vn_lower = "a-zàáâãèéêìíòóôõùúýăđĩũơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ";
         let person_re = format!(
-            r"(?i)(\b(?:my name is|name is|tôi tên là|tên là|họ và tên:?|ông|bà|anh|chị|mr\.?|mrs\.?|ms\.?|dr\.?)\s+)([{vn_upper}][{vn_lower}]+(?:\s+[{vn_upper}][{vn_lower}]+){{1,3}})"
+            r"((?i:\b(?:my name is|name is|tôi tên là|tên là|họ và tên:?|ông|bà|anh|chị|mr\.?|mrs\.?|ms\.?|dr\.?)\s+))([{vn_upper}][{vn_lower}]+(?:\s+[{vn_upper}][{vn_lower}]+){{1,3}})"
         );
 
         BuiltinPatterns {
@@ -135,7 +142,7 @@ impl EdgeDlpEngine {
     /// When `reversible` is true, masked values receive indexed placeholders and a local restore map.
     pub fn scan_and_mask(&self, raw_input: &str, reversible: bool) -> DlpScanResult {
         let policy = self.get_policy();
-        let text = normalize_nfc(raw_input);
+        let text = normalize_for_dlp(raw_input);
         if !policy.enabled || text.is_empty() {
             return DlpScanResult {
                 has_violations: false,

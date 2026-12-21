@@ -8,7 +8,18 @@
 
 use crate::pqc::{verify_pqc_hybrid_envelope, PqcHybridEnvelope};
 use crate::types::UpdateCheckResult;
+use base64::engine::general_purpose::STANDARD as B64_STD;
+use base64::Engine;
+use sha2::{Digest, Sha256};
 use std::time::Duration;
+
+fn compute_mldsa65_fp_hex(ml_pub_b64: &str) -> Option<String> {
+    let raw = B64_STD.decode(ml_pub_b64.trim()).ok()?;
+    if raw.len() != 1952 {
+        return None;
+    }
+    Some(hex::encode(Sha256::digest(&raw))[..16].to_ascii_lowercase())
+}
 
 pub const DEFAULT_PORTAL_BASE_URL: &str = "https://evonet-studio-portal.founder-27e.workers.dev";
 pub const CURRENT_DESKTOP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -64,6 +75,15 @@ pub async fn check_desktop_update(
     enterprise_server_url: Option<&str>,
     signing_ready: bool,
 ) -> UpdateCheckResult {
+    check_desktop_update_with_pins(portal_base_url, enterprise_server_url, None, signing_ready).await
+}
+
+pub async fn check_desktop_update_with_pins(
+    portal_base_url: Option<&str>,
+    enterprise_server_url: Option<&str>,
+    pinned_enterprise_pqc: Option<(&str, &str)>,
+    signing_ready: bool,
+) -> UpdateCheckResult {
     let target = current_updater_target();
     let current = CURRENT_DESKTOP_VERSION.to_string();
     let client = reqwest::Client::builder()
@@ -97,7 +117,17 @@ pub async fn check_desktop_update(
                                 .or_else(|| pub_val.get("mldsa65_public_key_b64"))
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
-                            if !ed_pub.is_empty() && !ml_pub.is_empty() {
+                            // Enterprise Mirror MUST match pinned Studio PQC keys (never accept self-signed untrusted key!)
+                            let mirror_pin_ok = if let Some((pin_ed, pin_fp)) = pinned_enterprise_pqc {
+                                let computed_fp = compute_mldsa65_fp_hex(ml_pub).unwrap_or_default();
+                                !ed_pub.is_empty()
+                                    && ed_pub.eq_ignore_ascii_case(pin_ed)
+                                    && !computed_fp.is_empty()
+                                    && (pin_fp.is_empty() || computed_fp.eq_ignore_ascii_case(pin_fp))
+                            } else {
+                                false
+                            };
+                            if mirror_pin_ok {
                                 if let Ok(env) =
                                     serde_json::from_value::<PqcHybridEnvelope>(sig_val.clone())
                                 {
@@ -179,16 +209,22 @@ pub async fn check_desktop_update(
                         .or_else(|| pub_val.get("mldsa65_public_key_b64"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let ml_fp = pub_val
+                    // Recompute ML-DSA-65 SHA-256 fingerprint directly from decoded public key bytes (NEVER trust unverified JSON string!)
+                    let computed_ml_fp = compute_mldsa65_fp_hex(ml_pub).unwrap_or_default();
+                    let claimed_ml_fp = pub_val
                         .get("mldsa65_fingerprint_sha256")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                        .unwrap_or("")
+                        .trim();
+                    let fp_consistent = !computed_ml_fp.is_empty()
+                        && (claimed_ml_fp.is_empty() || claimed_ml_fp.eq_ignore_ascii_case(&computed_ml_fp));
                     // Enforce pinned Portal public keys when talking to the official Portal host
                     let pin_ok = if base == DEFAULT_PORTAL_BASE_URL {
-                        ed_pub.eq_ignore_ascii_case(PINNED_PORTAL_ED25519_PUB_HEX)
-                            && ml_fp.eq_ignore_ascii_case(PINNED_PORTAL_MLDSA65_FP_SHA256)
+                        fp_consistent
+                            && ed_pub.eq_ignore_ascii_case(PINNED_PORTAL_ED25519_PUB_HEX)
+                            && computed_ml_fp.eq_ignore_ascii_case(PINNED_PORTAL_MLDSA65_FP_SHA256)
                     } else {
-                        !ed_pub.is_empty() && !ml_pub.is_empty()
+                        fp_consistent && !ed_pub.is_empty() && !ml_pub.is_empty()
                     };
                     if pin_ok {
                         if let Ok(env) = serde_json::from_value::<PqcHybridEnvelope>(sig_val.clone()) {

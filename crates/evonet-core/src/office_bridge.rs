@@ -16,9 +16,10 @@ use crate::vn_text::clean_vietnamese_document_text;
 use crate::EvoNetCore;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 pub const DEFAULT_OFFICE_BRIDGE_PORT: u16 = 17425;
 
@@ -42,19 +43,39 @@ const ALLOWED_OFFICE_ORIGINS: &[&str] = &[
 
 pub fn is_allowed_office_origin(origin: &str) -> bool {
     let norm = origin.trim().to_ascii_lowercase();
-    if norm.is_empty() || norm == "null" {
-        // Desktop WebView / local sideloaded Office taskpanes may omit Origin or send "null"
+    if norm.is_empty() {
+        // Native non-browser HTTP clients (Rust/Word Desktop/curl) omit Origin; Host + constant-time Token still enforced.
         return true;
     }
-    if norm.starts_with("chrome-extension://")
-        || norm.starts_with("moz-extension://")
-        || norm.starts_with("extension://")
-    {
-        return true;
+    // Reject opaque sandboxed iframe "null" origins and untrusted wildcard browser extensions!
+    if norm == "null" {
+        return false;
+    }
+    if let Ok(extra) = std::env::var("EVONET_OFFICE_ALLOWED_ORIGINS") {
+        if extra
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .any(|o| o.eq_ignore_ascii_case(&norm))
+        {
+            return true;
+        }
     }
     ALLOWED_OFFICE_ORIGINS
         .iter()
         .any(|o| o.eq_ignore_ascii_case(&norm))
+}
+
+fn is_allowed_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return true;
+    }
+    let host_only = h
+        .strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .unwrap_or_else(|| h.split(':').next().unwrap_or(""));
+    matches!(host_only, "127.0.0.1" | "localhost" | "::1")
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -154,6 +175,12 @@ pub async fn process_office_transform(
     let is_ent = core.current_mode() == AppMode::Enterprise;
     let should_mask = req.mask_pii || is_ent || req.action == "kiem_tra_nd13";
     let dlp_res = core.dlp.scan_and_mask(&clean_input, false);
+    if is_ent && dlp_res.action == "block" {
+        return Err(
+            "🛡️ Bị chặn bởi chính sách DLP Doanh nghiệp (Nghị định 13/2023/NĐ-CP). Văn bản Office chứa dữ liệu cấm gửi."
+                .to_string(),
+        );
+    }
     let (working_text, dlp_masked, dlp_matches) = if should_mask && dlp_res.total_matches > 0 {
         (dlp_res.sanitized_text.clone(), true, dlp_res.total_matches)
     } else {
@@ -263,6 +290,10 @@ pub async fn process_office_transform(
                 "enterprise".to_string(),
                 core.state_summary().pqc.enterprise_pqc_e2ee_active,
             ),
+            Err(crate::enterprise::EnterpriseError::RemoteWipeTriggered) => {
+                let _ = core.perform_remote_wipe();
+                return Err("Thiết bị đã bị Quản trị viên thu hồi (Remote Wipe).".to_string());
+            }
             _ => (
                 working_text.clone(),
                 "offline-nd30-normalizer".to_string(),
@@ -391,11 +422,17 @@ pub async fn spawn_office_bridge_server(
     core.set_office_bridge_running(true, addr.port());
 
     let core_bg = Arc::clone(&core);
+    let sem = Arc::new(Semaphore::new(32));
     tokio::spawn(async move {
         while let Ok((stream, _peer)) = listener.accept().await {
+            let Ok(permit) = sem.clone().try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
             let c = Arc::clone(&core_bg);
             tokio::spawn(async move {
-                let _ = handle_office_http_conn(stream, c).await;
+                let _permit = permit;
+                let _ = tokio::time::timeout(Duration::from_secs(60), handle_office_http_conn(stream, c)).await;
             });
         }
     });
@@ -407,7 +444,10 @@ async fn handle_office_http_conn(mut stream: TcpStream, core: Arc<EvoNetCore>) -
     let mut tmp = [0u8; 4096];
     let header_end;
     loop {
-        let n = stream.read(&mut tmp).await.map_err(|e| e.to_string())?;
+        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp))
+            .await
+            .map_err(|_| "Timeout reading HTTP header".to_string())?
+            .map_err(|e| e.to_string())?;
         if n == 0 {
             return Ok(());
         }
@@ -437,6 +477,19 @@ async fn handle_office_http_conn(mut stream: TcpStream, core: Arc<EvoNetCore>) -
         }
     }
 
+    // DNS rebinding defense: Host header MUST be localhost / 127.0.0.1 / [::1]
+    let host_hdr = headers.get("host").map(|s| s.as_str()).unwrap_or("");
+    if !is_allowed_loopback_host(host_hdr) {
+        write_http_json(
+            &mut stream,
+            403,
+            "",
+            &serde_json::json!({ "error": "Host header không hợp lệ (chặn DNS rebinding)." }),
+        )
+        .await?;
+        return Ok(());
+    }
+
     let origin = headers.get("origin").cloned().unwrap_or_default();
     if !is_allowed_office_origin(&origin) {
         write_http_json(
@@ -448,7 +501,7 @@ async fn handle_office_http_conn(mut stream: TcpStream, core: Arc<EvoNetCore>) -
         .await?;
         return Ok(());
     }
-    let cors_origin = if origin.is_empty() { "*" } else { origin.as_str() };
+    let cors_origin = if origin.is_empty() { "" } else { origin.as_str() };
 
     if method == "OPTIONS" {
         let resp = format!(

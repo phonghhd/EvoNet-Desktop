@@ -333,12 +333,26 @@ pub async fn ocr_file_offline(
         }
     };
 
-    let mut temp_dir: Option<PathBuf> = None;
+    struct TempDirGuard(Option<PathBuf>);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Some(ref td) = self.0 {
+                let _ = fs::remove_dir_all(td);
+            }
+        }
+    }
+
+    let mut temp_guard = TempDirGuard(None);
     let image_paths: Vec<PathBuf> = if ext == "pdf" {
         let dir = std::env::temp_dir().join(format!("evonet_ocr_{}", Uuid::new_v4().simple()));
-        let pages = extract_pdf_page_images(path, &dir, sidecar_bin_dir, max_pages)?;
-        temp_dir = Some(dir);
-        pages
+        fs::create_dir_all(&dir).map_err(|e| format!("Không tạo được thư mục tạm OCR: {}", e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        temp_guard.0 = Some(dir.clone());
+        extract_pdf_page_images(path, &dir, sidecar_bin_dir, max_pages)?
     } else if is_ocr_image_extension(&ext) {
         vec![path.to_path_buf()]
     } else {
@@ -380,9 +394,7 @@ pub async fn ocr_file_offline(
         format!("vision_llm_offline ({})", model)
     };
 
-    if let Some(td) = temp_dir {
-        let _ = fs::remove_dir_all(td);
-    }
+    drop(temp_guard);
 
     let joined = page_texts.join("\n\n");
     let char_count = joined.chars().count();

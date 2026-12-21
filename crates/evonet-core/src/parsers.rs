@@ -36,9 +36,18 @@ pub struct ParsedDocument {
     pub legacy_font_converted: bool,
 }
 
+const MAX_PARSE_FILE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_DOCX_XML_BYTES: u64 = 25 * 1024 * 1024;
+
 pub fn parse_document(path: &Path) -> Result<ParsedDocument, ParseError> {
     let meta = fs::metadata(path)
         .map_err(|e| ParseError::Io(path.display().to_string(), e.to_string()))?;
+    if meta.len() > MAX_PARSE_FILE_BYTES {
+        return Err(ParseError::Malformed(format!(
+            "Tệp quá lớn ({} MB > giới hạn an toàn 50 MB).",
+            meta.len() / (1024 * 1024)
+        )));
+    }
     let file_name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -190,15 +199,28 @@ fn parse_docx(
     let mut archive = ZipArchive::new(file)
         .map_err(|e| ParseError::Malformed(format!("File DOCX không hợp lệ: {}", e)))?;
 
-    let mut xml_str = String::new();
+    let mut xml_bytes = Vec::new();
     {
-        let mut doc_xml = archive
+        let doc_xml = archive
             .by_name("word/document.xml")
             .map_err(|e| ParseError::Malformed(format!("Thiếu word/document.xml: {}", e)))?;
+        if doc_xml.size() > MAX_DOCX_XML_BYTES {
+            return Err(ParseError::Malformed(
+                "word/document.xml vượt quá giới hạn giải nén an toàn (25 MB).".to_string(),
+            ));
+        }
         doc_xml
-            .read_to_string(&mut xml_str)
+            .take(MAX_DOCX_XML_BYTES + 1)
+            .read_to_end(&mut xml_bytes)
             .map_err(|e| ParseError::Malformed(e.to_string()))?;
+        if (xml_bytes.len() as u64) > MAX_DOCX_XML_BYTES {
+            return Err(ParseError::Malformed(
+                "word/document.xml vượt quá giới hạn giải nén an toàn (25 MB — chặn zip bomb).".to_string(),
+            ));
+        }
     }
+    let xml_str = String::from_utf8(xml_bytes)
+        .map_err(|e| ParseError::Malformed(format!("word/document.xml không phải UTF-8 hợp lệ: {}", e)))?;
 
     let mut reader = XmlReader::from_str(&xml_str);
     reader.config_mut().trim_text(false);

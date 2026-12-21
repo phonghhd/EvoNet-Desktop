@@ -229,9 +229,13 @@ impl ProfileStorage {
             AppMode::Personal => "personal",
             AppMode::Enterprise => "enterprise",
         };
+        let enc_title = self
+            .vault
+            .encrypt_text(title, &format!("sessions:{}:title", id))
+            .map_err(|e| StorageError::Custom(e.to_string()))?;
         conn.execute(
             "INSERT INTO sessions (id, title, mode, tenant_id, model, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, title, mode_str, tenant_id, model, now, now],
+            params![id, enc_title, mode_str, tenant_id, model, now, now],
         )?;
         Ok(ChatSession {
             id,
@@ -253,6 +257,11 @@ impl ProfileStorage {
              FROM sessions s ORDER BY s.updated_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |r| {
+            let id: String = r.get(0)?;
+            let raw_title: String = r.get(1)?;
+            let title = self
+                .vault
+                .decrypt_text(&raw_title, &format!("sessions:{}:title", id));
             let mode_s: String = r.get(2)?;
             let mode = if mode_s == "enterprise" {
                 AppMode::Enterprise
@@ -260,8 +269,8 @@ impl ProfileStorage {
                 AppMode::Personal
             };
             Ok(ChatSession {
-                id: r.get(0)?,
-                title: r.get(1)?,
+                id,
+                title,
                 mode,
                 tenant_id: r.get(3)?,
                 model: r.get(4)?,
@@ -298,6 +307,10 @@ impl ProfileStorage {
         let now = Utc::now().to_rfc3339();
         let id = Uuid::new_v4().to_string();
         let cit_json = serde_json::to_string(citations)?;
+        let enc_cit = self
+            .vault
+            .encrypt_text(&cit_json, &format!("messages:{}:citations", id))
+            .map_err(|e| StorageError::Custom(e.to_string()))?;
         let enc_content = self
             .vault
             .encrypt_text(content, &format!("messages:{}:content", id))
@@ -311,14 +324,14 @@ impl ProfileStorage {
                 role,
                 enc_content,
                 model,
-                cit_json,
+                enc_cit,
                 dlp_action,
                 dlp_masked_count as i64,
                 now
             ],
         )?;
 
-        // Auto-title session on first user message
+        // Auto-title session on first user message (encrypted at rest!)
         if role == "user" {
             let cur_title: Option<String> = conn
                 .query_row(
@@ -326,7 +339,11 @@ impl ProfileStorage {
                     params![session_id],
                     |r| r.get(0),
                 )
-                .ok();
+                .ok()
+                .map(|raw: String| {
+                    self.vault
+                        .decrypt_text(&raw, &format!("sessions:{}:title", session_id))
+                });
             if matches!(cur_title.as_deref(), Some("Cuộc trò chuyện mới") | Some("")) {
                 let snippet: String = content
                     .split_whitespace()
@@ -336,9 +353,13 @@ impl ProfileStorage {
                     .take(56)
                     .collect();
                 if !snippet.is_empty() {
+                    let enc_snip = self
+                        .vault
+                        .encrypt_text(&snippet, &format!("sessions:{}:title", session_id))
+                        .map_err(|e| StorageError::Custom(e.to_string()))?;
                     conn.execute(
                         "UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
-                        params![snippet, now, session_id],
+                        params![enc_snip, now, session_id],
                     )?;
                 }
             } else {
@@ -380,7 +401,10 @@ impl ProfileStorage {
             let raw_content: String = r.get(3)?;
             let cit_raw: String = r.get(5)?;
             let raw_corrected: Option<String> = r.get(9)?;
-            let citations: Vec<Citation> = serde_json::from_str(&cit_raw).unwrap_or_default();
+            let cit_dec = self
+                .vault
+                .decrypt_text(&cit_raw, &format!("messages:{}:citations", id));
+            let citations: Vec<Citation> = serde_json::from_str(&cit_dec).unwrap_or_default();
             let content = self
                 .vault
                 .decrypt_text(&raw_content, &format!("messages:{}:content", id));
@@ -454,12 +478,16 @@ impl ProfileStorage {
         let doc_id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
 
+        let enc_doc_name = self
+            .vault
+            .encrypt_text(name, &format!("documents:{}:name", doc_id))
+            .map_err(|e| StorageError::Custom(e.to_string()))?;
         tx.execute(
             "INSERT INTO documents (id, name, file_type, size_bytes, chunk_count, page_or_sheet_count, needs_ocr, legacy_font_converted, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 doc_id,
-                name,
+                enc_doc_name,
                 file_type,
                 size_bytes as i64,
                 chunks.len() as i64,
@@ -519,9 +547,14 @@ impl ProfileStorage {
              FROM documents ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], |r| {
+            let id: String = r.get(0)?;
+            let raw_name: String = r.get(1)?;
+            let name = self
+                .vault
+                .decrypt_text(&raw_name, &format!("documents:{}:name", id));
             Ok(LocalDocument {
-                id: r.get(0)?,
-                name: r.get(1)?,
+                id,
+                name,
                 file_type: r.get(2)?,
                 size_bytes: r.get::<_, i64>(3)? as u64,
                 chunk_count: r.get::<_, i64>(4)? as usize,
@@ -598,6 +631,11 @@ impl ProfileStorage {
         let mut scored: Vec<ChunkRow> = Vec::new();
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;
+            let doc_id: String = r.get(1)?;
+            let raw_doc_name: String = r.get(2)?;
+            let doc_name = self
+                .vault
+                .decrypt_text(&raw_doc_name, &format!("documents:{}:name", doc_id));
             let raw_content: String = r.get(4)?;
             let blob: Vec<u8> = r.get(5)?;
             let emb = bytes_to_vec(&blob);
@@ -607,8 +645,8 @@ impl ProfileStorage {
                 .decrypt_text(&raw_content, &format!("chunks:{}:content", id));
             Ok(ChunkRow {
                 id,
-                doc_id: r.get(1)?,
-                doc_name: r.get(2)?,
+                doc_id,
+                doc_name,
                 location: r.get(3)?,
                 content,
                 sim,
@@ -766,16 +804,31 @@ impl ProfileStorage {
     // ------------------------------------------------------------------
     pub fn get_setting(&self, key: &str) -> Option<String> {
         let conn = self.connect().ok()?;
-        conn.query_row("SELECT value FROM kv_settings WHERE key = ?1", params![key], |r| r.get(0))
-            .ok()
+        let raw: String = conn
+            .query_row("SELECT value FROM kv_settings WHERE key = ?1", params![key], |r| r.get(0))
+            .ok()?;
+        Some(self.vault.decrypt_text(&raw, &format!("kv_settings:{}", key)))
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), StorageError> {
         let conn = self.connect()?;
+        let stored = if key == "office_bridge_token" || key.starts_with("pqc_pin:") || key.contains("token") || key.contains("secret") {
+            self.vault
+                .encrypt_text(value, &format!("kv_settings:{}", key))
+                .map_err(|e| StorageError::Custom(e.to_string()))?
+        } else {
+            value.to_string()
+        };
         conn.execute(
             "INSERT INTO kv_settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![key, value],
+            params![key, stored],
         )?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<(), StorageError> {
+        let conn = self.connect()?;
+        conn.execute("DELETE FROM kv_settings WHERE key = ?1", params![key])?;
         Ok(())
     }
 }

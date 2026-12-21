@@ -18,6 +18,7 @@ struct RunningSidecar {
     model_path: PathBuf,
     model_name: String,
     port: u16,
+    api_key: String,
     started_at: Instant,
     last_activity: Instant,
 }
@@ -109,6 +110,14 @@ impl ManagedSidecarManager {
         }
     }
 
+    /// Return the ephemeral per-launch API key for the managed `llama-server` instance (if running).
+    pub fn current_api_key(&self) -> Option<String> {
+        if let Ok(g) = self.running.lock() {
+            return g.as_ref().map(|p| p.api_key.clone());
+        }
+        None
+    }
+
     /// Reap idle `llama-server` if inactive for more than `max_idle_secs` (saves laptop RAM & battery).
     pub fn reap_if_idle(&self, max_idle_secs: u64) -> bool {
         if let Ok(mut g) = self.running.lock() {
@@ -183,6 +192,12 @@ impl ManagedSidecarManager {
 
         self.stop_llama_server();
 
+        // P1: Protect local llama-server (127.0.0.1:<port>) with a per-launch CSPRNG API key
+        // so unrelated local processes or browser tabs cannot invoke the corporate GGUF model.
+        let mut raw_key = [0u8; 24];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw_key);
+        let api_key = format!("evn_llama_{}", hex::encode(raw_key));
+
         let child = Command::new(&bin)
             .args([
                 "--model",
@@ -195,6 +210,8 @@ impl ManagedSidecarManager {
                 &ctx_size.max(2048).to_string(),
                 "-ngl",
                 &gpu_layers.to_string(),
+                "--api-key",
+                &api_key,
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -216,6 +233,7 @@ impl ManagedSidecarManager {
                 model_path: model_path.to_path_buf(),
                 model_name,
                 port,
+                api_key,
                 started_at: now,
                 last_activity: now,
             });

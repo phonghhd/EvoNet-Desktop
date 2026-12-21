@@ -8,6 +8,7 @@ pub mod dlp;
 pub mod embeddings;
 pub mod engines;
 pub mod enterprise;
+pub mod mdm;
 pub mod model_hub;
 pub mod ocr;
 pub mod office_bridge;
@@ -28,6 +29,7 @@ use crate::engines::{
     LocalChatMessage, LocalRuntimeConfig,
 };
 use crate::enterprise::{EnterpriseClient, EnterpriseError, LoginResponse, TokenVault};
+use crate::mdm::{load_mdm_policy, MdmPolicy};
 use crate::model_hub::{
     curated_gguf_catalog, llama_server_binary_spec_for_host, DownloadManager, DownloadVerifyPolicy,
 };
@@ -40,9 +42,89 @@ use crate::solutions::{
 };
 use crate::storage::{ProfileStorage, StorageError};
 use crate::types::*;
-use crate::updater::check_desktop_update as run_update_check;
+use crate::updater::check_desktop_update_with_pins as run_update_check_with_pins;
 use crate::vn_text::chunk_vietnamese_sections;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+/// Strictly validate a single path segment (blocks `..`, `/`, `\`, `:`, control chars, NUL).
+fn sanitize_single_path_component(raw: &str, field: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(CoreError::Message(format!(
+            "Tên tệp/thư mục '{}' không hợp lệ (chặn path traversal).",
+            field
+        )));
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(trimmed.to_string()),
+        _ => Err(CoreError::Message(format!(
+            "Tên tệp/thư mục '{}' không hợp lệ (chặn path traversal).",
+            field
+        ))),
+    }
+}
+
+/// Strictly validate a relative sub-path (only Normal components, no `..`, absolute roots, drive prefixes, or backslashes).
+fn sanitize_relative_subpath(raw: &str, field: &str) -> Result<PathBuf, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(CoreError::Message(format!(
+            "Đường dẫn tương đối '{}' không hợp lệ (chặn path traversal).",
+            field
+        )));
+    }
+    let mut out = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => out.push(seg),
+            _ => {
+                return Err(CoreError::Message(format!(
+                    "Đường dẫn tương đối '{}' chứa thành phần cấm (chặn path traversal).",
+                    field
+                )));
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(CoreError::Message(format!("Đường dẫn '{}' bị rỗng.", field)));
+    }
+    Ok(out)
+}
+
+fn validate_custom_https_and_sha256(url: &str, expected_sha256: Option<&str>) -> Result<String, CoreError> {
+    let u = url.trim();
+    if !u.starts_with("https://") {
+        return Err(CoreError::Message(
+            "URL tải tùy chỉnh bắt buộc dùng HTTPS (https://) để bảo vệ chuỗi cung ứng.".to_string(),
+        ));
+    }
+    let sha = expected_sha256
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            CoreError::Message(
+                "URL tải tùy chỉnh bắt buộc cung cấp mã SHA-256 (64 ký tự hex) để kiểm toàn vẹn (fail-closed)."
+                    .to_string(),
+            )
+        })?;
+    Ok(sha)
+}
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -76,12 +158,20 @@ pub struct EvoNetCore {
     pub sidecar: ManagedSidecarManager,
     pub downloads: DownloadManager,
     pub enterprise: EnterpriseClient,
+    mdm_policy: Option<MdmPolicy>,
     office_bridge_token: RwLock<String>,
     office_bridge_state: RwLock<(bool, u16)>,
 }
 
 impl EvoNetCore {
     pub fn new(data_root: Option<PathBuf>) -> Result<Self, CoreError> {
+        Self::new_with_mdm_policy(data_root, load_mdm_policy())
+    }
+
+    pub fn new_with_mdm_policy(
+        data_root: Option<PathBuf>,
+        mdm_policy: Option<MdmPolicy>,
+    ) -> Result<Self, CoreError> {
         let root = data_root.unwrap_or_else(|| {
             dirs::data_local_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
@@ -134,11 +224,35 @@ impl EvoNetCore {
             }
         };
 
-        // Restore last Enterprise server URL if present (token remains in OS Keychain)
+        // Apply OS-level Enterprise MDM policy.json (if deployed by IT) BEFORE restoring/connecting!
+        if let Some(ref mp) = mdm_policy {
+            if let Some(ref srv) = mp.server_url {
+                if let Ok(norm_mdm) = enterprise.set_server_url(srv) {
+                    if let (Some(ref ed_pub), Some(ref ml_fp)) =
+                        (&mp.pqc_ed25519_pub_hex, &mp.pqc_mldsa65_fingerprint)
+                    {
+                        enterprise.pin_server_pqc_keys(&norm_mdm, ed_pub, ml_fp);
+                    }
+                }
+            }
+        }
+
+        // Restore last Enterprise server URL & persisted TOFU/MDM PQC pin (token remains in OS Keychain)
         let mut ent_store = None;
         if let Some(last_srv) = personal.get_setting("last_enterprise_server") {
-            if enterprise.set_server_url(&last_srv).is_ok() && enterprise.has_active_session() {
-                ent_store = ProfileStorage::open_enterprise(&root, &last_srv).ok();
+            if let Ok(norm) = enterprise.set_server_url(&last_srv) {
+                // Only apply persisted TOFU pin if MDM didn't already pin an authoritative key for this server
+                if enterprise.get_pinned_pqc_keys(&norm).is_none() {
+                    let pin_key = format!("pqc_pin:{}", storage::org_profile_hash(&norm));
+                    if let Some(saved_pin) = personal.get_setting(&pin_key) {
+                        if let Some((ed_pub, ml_fp)) = saved_pin.split_once('|') {
+                            enterprise.pin_server_pqc_keys(&norm, ed_pub, ml_fp);
+                        }
+                    }
+                }
+                if enterprise.has_active_session() {
+                    ent_store = ProfileStorage::open_enterprise(&root, &norm).ok();
+                }
             }
         }
 
@@ -155,6 +269,7 @@ impl EvoNetCore {
             sidecar,
             downloads,
             enterprise,
+            mdm_policy,
             office_bridge_token: RwLock::new(office_tok),
             office_bridge_state: RwLock::new((false, office_bridge::DEFAULT_OFFICE_BRIDGE_PORT)),
         })
@@ -168,11 +283,91 @@ impl EvoNetCore {
         self.mode.read().map(|m| *m).unwrap_or(AppMode::Personal)
     }
 
+    pub fn mdm_policy(&self) -> Option<&MdmPolicy> {
+        self.mdm_policy.as_ref()
+    }
+
+    /// Maximum offline seconds allowed for an Enterprise session before forcing re-verification/wipe.
+    pub fn enterprise_max_offline_secs(&self) -> u64 {
+        if let Some(h) = self.mdm_policy.as_ref().and_then(|m| m.max_offline_hours) {
+            return h.saturating_mul(3600);
+        }
+        if let Ok(raw) = std::env::var("EVONET_MAX_OFFLINE_HOURS") {
+            if let Ok(h) = raw.trim().parse::<u64>() {
+                return h.clamp(1, 24 * 30).saturating_mul(3600);
+            }
+        }
+        24 * 3600
+    }
+
+    fn record_enterprise_verified_now(&self) {
+        let now = chrono::Utc::now().timestamp().max(0);
+        let _ = self
+            .personal_storage
+            .set_setting("enterprise_last_verified_epoch", &now.to_string());
+    }
+
+    pub fn is_enterprise_offline_expired(&self) -> bool {
+        let Some(raw) = self.personal_storage.get_setting("enterprise_last_verified_epoch") else {
+            return false;
+        };
+        let Ok(last_ts) = raw.trim().parse::<i64>() else {
+            return false;
+        };
+        let now = chrono::Utc::now().timestamp();
+        let elapsed = now.saturating_sub(last_ts).max(0) as u64;
+        elapsed > self.enterprise_max_offline_secs()
+    }
+
+    /// Active heartbeat to verify Enterprise session status & enforce Remote Wipe / Offline TTL.
+    /// Returns `Ok(true)` if session is healthy (or not in Enterprise), `Ok(false)` if wiped/expired.
+    pub async fn enterprise_heartbeat(&self) -> Result<bool, CoreError> {
+        if !self.enterprise.has_active_session() {
+            return Ok(true);
+        }
+        match self.enterprise.refresh_session().await {
+            Ok(_) => {
+                self.record_enterprise_verified_now();
+                Ok(true)
+            }
+            Err(EnterpriseError::RemoteWipeTriggered) => {
+                let _ = self.perform_remote_wipe();
+                Ok(false)
+            }
+            Err(_) => {
+                // Server unreachable or transient error: enforce mandatory offline TTL so stolen/revoked
+                // devices cannot stay offline forever with cached Enterprise data.
+                if self.is_enterprise_offline_expired() {
+                    let _ = self.perform_remote_wipe();
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+        }
+    }
+
     pub fn switch_mode(&self, mode: AppMode) -> Result<AppStateSummary, CoreError> {
-        if mode == AppMode::Enterprise && !self.enterprise.has_active_session() {
-            return Err(CoreError::Enterprise(EnterpriseError::NotConnected));
+        if mode == AppMode::Enterprise {
+            if !self.enterprise.has_active_session() {
+                return Err(CoreError::Enterprise(EnterpriseError::NotConnected));
+            }
+            if self.is_enterprise_offline_expired() {
+                let _ = self.perform_remote_wipe();
+                return Err(CoreError::Enterprise(EnterpriseError::RemoteWipeTriggered));
+            }
         }
         if mode == AppMode::Personal {
+            if self
+                .mdm_policy
+                .as_ref()
+                .and_then(|m| m.allow_personal_mode)
+                == Some(false)
+            {
+                return Err(CoreError::Message(
+                    "Quản trị viên Doanh nghiệp đã khóa chế độ Cá nhân trên máy trạm này (MDM policy.json)."
+                        .to_string(),
+                ));
+            }
             if let Some(boot) = self.enterprise.cached_bootstrap() {
                 if !boot.desktop_policy.allow_personal_mode {
                     return Err(CoreError::Message(
@@ -483,7 +678,36 @@ impl EvoNetCore {
         let mode = self.current_mode();
 
         if mode == AppMode::Enterprise {
+            if self.is_enterprise_offline_expired() {
+                let _ = self.perform_remote_wipe();
+                let _ = tx
+                    .send(ChatStreamEvent::Error {
+                        message: "Phiên Doanh nghiệp đã quá hạn hoạt động ngoại tuyến (Offline TTL) — dữ liệu doanh nghiệp cục bộ đã bị xóa theo chính sách Zero-Trust.".to_string(),
+                        remote_wipe: true,
+                    })
+                    .await;
+                return Err(CoreError::Enterprise(EnterpriseError::RemoteWipeTriggered));
+            }
             let dlp_preview = self.dlp.scan_and_mask(user_message, false);
+            // P0: NEVER store raw unmasked blocked secrets in SQLite messages or plaintext sessions.title!
+            if dlp_preview.action == "block" {
+                let cats: Vec<String> = dlp_preview.matches.iter().map(|m| m.rule_name.clone()).collect();
+                let _ = tx
+                    .send(ChatStreamEvent::DlpStatus {
+                        action: dlp_preview.action.clone(),
+                        masked_count: dlp_preview.total_matches,
+                        categories: cats,
+                    })
+                    .await;
+                let err_msg = "🛡️ Bị chặn bởi chính sách DLP Doanh nghiệp (Nghị định 13/2023/NĐ-CP). Nội dung chứa thông tin mật không được phép lưu hoặc gửi.".to_string();
+                let _ = tx
+                    .send(ChatStreamEvent::Error {
+                        message: err_msg.clone(),
+                        remote_wipe: false,
+                    })
+                    .await;
+                return Err(CoreError::Enterprise(EnterpriseError::Server(400, err_msg)));
+            }
             let stored_user_text = if dlp_preview.action == "mask" {
                 dlp_preview.sanitized_text.clone()
             } else {
@@ -619,7 +843,7 @@ impl EvoNetCore {
             });
         }
 
-        let cfg = self.runtime_cfg.read().expect("cfg").clone();
+        let cfg = self.runtime_config_snapshot();
         if runtime == "llama_cpp" {
             self.sidecar.touch_activity();
         }
@@ -686,6 +910,7 @@ impl EvoNetCore {
                 .personal_storage
                 .set_setting(&pin_key, &format!("{}|{}", ed_pub, ml_fp));
         }
+        self.record_enterprise_verified_now();
 
         if let Some(first_t) = boot.tenants.first() {
             self.set_active_tenant(Some(first_t.tenant_id.clone()));
@@ -718,14 +943,30 @@ impl EvoNetCore {
 
     pub fn perform_remote_wipe(&self) -> Result<(), CoreError> {
         let srv = self.enterprise.server_url();
+        // 1. Stop any running managed llama-server that might be serving corporate fine-tuned GGUF weights
+        let _ = self.sidecar.stop_llama_server();
+        // 2. Switch back to Personal mode, clear Enterprise session, Keychain token & PQC KEM cache
         if let Ok(mut m) = self.mode.write() {
             *m = AppMode::Personal;
         }
         self.set_active_tenant(None);
+        self.enterprise.clear_local_session();
         if let Ok(mut g) = self.enterprise_storage.write() {
             *g = None;
         }
+        let _ = self.personal_storage.delete_setting("last_enterprise_server");
+        let _ = self
+            .personal_storage
+            .delete_setting("enterprise_last_verified_epoch");
+        // 3. Wipe corporate fine-tuned GGUF weights downloaded from Enterprise Studio
+        let ent_gguf_dir = self.data_root.join("models").join("enterprise_gguf");
+        if ent_gguf_dir.exists() {
+            let _ = std::fs::remove_dir_all(&ent_gguf_dir);
+        }
+        // 4. Cryptographically erase Enterprise SQLite profile & DEK
         if let Some(s) = srv {
+            let pin_key = format!("pqc_pin:{}", storage::org_profile_hash(&s));
+            let _ = self.personal_storage.delete_setting(&pin_key);
             ProfileStorage::remote_wipe_enterprise_profile(&self.data_root, &s)?;
         }
         Ok(())
@@ -855,16 +1096,15 @@ impl EvoNetCore {
                 ))
             })?;
 
-        let dest_dir = self.data_root.join("models").join("embeddings").join(&bundle.id);
+        let safe_bundle_id = sanitize_single_path_component(&bundle.id, "bundle.id")?;
+        let dest_dir = self.data_root.join("models").join("embeddings").join(&safe_bundle_id);
         let mut total_bytes = 0u64;
         let mut all_verified = true;
         let mut all_pqc_verified = !bundle.files.is_empty();
         for f in &bundle.files {
-            if f.rel_path.contains("..") || f.rel_path.starts_with('/') {
-                return Err(CoreError::Message("Đường dẫn tệp ONNX không hợp lệ.".to_string()));
-            }
-            let dest_file = dest_dir.join(&f.rel_path);
-            let (written, verified, pqc_ok) = self
+            let safe_rel = sanitize_relative_subpath(&f.rel_path, "rel_path")?;
+            let dest_file = dest_dir.join(&safe_rel);
+            let (written, verified, pqc_ok) = match self
                 .enterprise
                 .download_studio_artifact_verified(
                     "onnx",
@@ -873,7 +1113,15 @@ impl EvoNetCore {
                     &dest_file,
                     Some(&f.sha256),
                 )
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(EnterpriseError::RemoteWipeTriggered) => {
+                    self.perform_remote_wipe()?;
+                    return Err(CoreError::Enterprise(EnterpriseError::RemoteWipeTriggered));
+                }
+                Err(e) => return Err(CoreError::Enterprise(e)),
+            };
             total_bytes += written;
             all_verified &= verified;
             all_pqc_verified &= pqc_ok;
@@ -914,12 +1162,13 @@ impl EvoNetCore {
                 ))
             })?;
 
+        let safe_name = sanitize_single_path_component(&item.name, "gguf.name")?;
         let dest = self
             .data_root
             .join("models")
             .join("enterprise_gguf")
-            .join(&item.name);
-        let (written, verified, pqc_ok) = self
+            .join(&safe_name);
+        let (written, verified, pqc_ok) = match self
             .enterprise
             .download_studio_artifact_verified(
                 "gguf",
@@ -928,7 +1177,15 @@ impl EvoNetCore {
                 &dest,
                 Some(&item.sha256),
             )
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(EnterpriseError::RemoteWipeTriggered) => {
+                self.perform_remote_wipe()?;
+                return Err(CoreError::Enterprise(EnterpriseError::RemoteWipeTriggered));
+            }
+            Err(e) => return Err(CoreError::Enterprise(e)),
+        };
 
         Ok(ArtifactDownloadResult {
             kind: "gguf".to_string(),
@@ -1030,11 +1287,28 @@ impl EvoNetCore {
         }
 
         if self.current_mode() == AppMode::Enterprise {
-            if let Ok(studio_res) = self
+            let dlp_res = self.dlp.scan_and_mask(&content, false);
+            if dlp_res.action == "block" {
+                return Err(CoreError::Enterprise(EnterpriseError::Server(
+                    400,
+                    "🛡️ Bị chặn bởi chính sách DLP Doanh nghiệp: hợp đồng chứa thông tin mật cấm gửi tới Studio.".to_string(),
+                )));
+            }
+            let send_content = if dlp_res.action == "mask" {
+                dlp_res.sanitized_text.as_str()
+            } else {
+                content.as_str()
+            };
+            match self
                 .enterprise
-                .review_legal_via_studio(&content, None, contract_type)
+                .review_legal_via_studio(send_content, None, contract_type)
                 .await
             {
+                Err(EnterpriseError::RemoteWipeTriggered) => {
+                    self.perform_remote_wipe()?;
+                    return Err(CoreError::Enterprise(EnterpriseError::RemoteWipeTriggered));
+                }
+                Ok(studio_res) => {
                 let alerts: Vec<LegalRiskAlert> = studio_res
                     .get("alerts")
                     .and_then(|v| v.as_array())
@@ -1095,6 +1369,8 @@ impl EvoNetCore {
                     ocr_used,
                     ocr_engine,
                 });
+                }
+                Err(_) => {}
             }
         }
 
@@ -1121,7 +1397,24 @@ impl EvoNetCore {
         }
 
         if self.current_mode() == AppMode::Enterprise {
-            if let Ok(studio_res) = self.enterprise.extract_via_studio(&content, preset).await {
+            let dlp_res = self.dlp.scan_and_mask(&content, false);
+            if dlp_res.action == "block" {
+                return Err(CoreError::Enterprise(EnterpriseError::Server(
+                    400,
+                    "🛡️ Bị chặn bởi chính sách DLP Doanh nghiệp: tài liệu chứa thông tin mật cấm gửi tới Studio.".to_string(),
+                )));
+            }
+            let send_content = if dlp_res.action == "mask" {
+                dlp_res.sanitized_text.as_str()
+            } else {
+                content.as_str()
+            };
+            match self.enterprise.extract_via_studio(send_content, preset).await {
+                Err(EnterpriseError::RemoteWipeTriggered) => {
+                    self.perform_remote_wipe()?;
+                    return Err(CoreError::Enterprise(EnterpriseError::RemoteWipeTriggered));
+                }
+                Ok(studio_res) => {
                 if let Some(first) = studio_res
                     .get("records")
                     .and_then(|v| v.as_array())
@@ -1154,6 +1447,8 @@ impl EvoNetCore {
                         });
                     }
                 }
+                }
+                Err(_) => {}
             }
         }
 
@@ -1197,17 +1492,23 @@ impl EvoNetCore {
         progress_tx: Option<mpsc::Sender<DownloadProgressEvent>>,
     ) -> Result<DownloadProgressEvent, CoreError> {
         let mut spec = self.llama_server_binary_spec();
+        let mut require_sha = spec.expected_sha256.is_some();
+        let mut eff_sha = expected_sha256
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| spec.expected_sha256.clone());
         if let Some(u) = custom_url.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            let validated_sha = validate_custom_https_and_sha256(u, expected_sha256)?;
             spec.download_url = u.to_string();
             if u.ends_with(".tar.gz") || u.ends_with(".tgz") {
                 spec.archive_format = "tar.gz".to_string();
             }
+            eff_sha = Some(validated_sha);
+            require_sha = true;
         }
         let policy = DownloadVerifyPolicy {
-            expected_sha256: expected_sha256
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| spec.expected_sha256.clone()),
+            expected_sha256: eff_sha,
+            require_sha256: require_sha,
             ..Default::default()
         };
         let bin_dir = self.sidecar.sidecar_bin_dir();
@@ -1227,9 +1528,10 @@ impl EvoNetCore {
         expected_sha256: Option<&str>,
         progress_tx: Option<mpsc::Sender<DownloadProgressEvent>>,
     ) -> Result<DownloadProgressEvent, CoreError> {
-        let (item_id, label, url, filename, default_sha) = if let Some(u) =
+        let (item_id, label, url, filename, default_sha, require_sha) = if let Some(u) =
             custom_url.map(|s| s.trim()).filter(|s| !s.is_empty())
         {
+            let validated_sha = validate_custom_https_and_sha256(u, expected_sha256)?;
             let fname = custom_filename
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
@@ -1243,16 +1545,18 @@ impl EvoNetCore {
                         .unwrap_or("custom-model.gguf")
                         .to_string()
                 });
-            if !fname.to_ascii_lowercase().ends_with(".gguf") || fname.contains("..") || fname.contains('/') || fname.contains('\\') {
+            let safe_fname = sanitize_single_path_component(&fname, "custom_filename")?;
+            if !safe_fname.to_ascii_lowercase().ends_with(".gguf") {
                 return Err(CoreError::Message("Tên tệp GGUF không hợp lệ (phải kết thúc bằng .gguf).".to_string()));
             }
-            (spec_id.to_string(), fname.clone(), u.to_string(), fname, None)
+            (spec_id.to_string(), safe_fname.clone(), u.to_string(), safe_fname, Some(validated_sha), true)
         } else {
             let spec = curated_gguf_catalog()
                 .into_iter()
                 .find(|m| m.id == spec_id || m.filename == spec_id)
                 .ok_or_else(|| CoreError::Message(format!("Không tìm thấy model '{}' trong danh mục GGUF Tiếng Việt.", spec_id)))?;
-            (spec.id, spec.name, spec.download_url, spec.filename, spec.expected_sha256)
+            let req_sha = spec.expected_sha256.is_some();
+            (spec.id, spec.name, spec.download_url, spec.filename, spec.expected_sha256, req_sha)
         };
 
         let dest = self.data_root.join("models").join("gguf").join(&filename);
@@ -1261,6 +1565,7 @@ impl EvoNetCore {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .or(default_sha),
+            require_sha256: require_sha,
             ..Default::default()
         };
         self.downloads
@@ -1303,6 +1608,7 @@ impl EvoNetCore {
                 ))
             })?;
 
+        let safe_name = sanitize_single_path_component(&item.name, "gguf.name")?;
         let (url, headers) = self
             .enterprise
             .artifact_download_request_spec("gguf", &item.id, None)?;
@@ -1310,16 +1616,21 @@ impl EvoNetCore {
             .data_root
             .join("models")
             .join("enterprise_gguf")
-            .join(&item.name);
+            .join(&safe_name);
 
-        let (ed_pub, ml_pub) = catalog
-            .pqc_signing_public_key
-            .map(|k| (Some(k.ed25519_pub), Some(k.mldsa65_pub)))
-            .unwrap_or((None, None));
-        let require_pqc = item.pqc_signature.is_some();
+        // P0: Always anchor PQC verification to verified/pinned Studio keys (NEVER trust untrusted catalog.pqc_signing_public_key!)
+        let trusted_pk = self
+            .enterprise
+            .cached_pqc_doc()
+            .and_then(|d| d.signing_public_key);
+        let (ed_pub, ml_pub, require_pqc) = match trusted_pk {
+            Some(pk) => (Some(pk.ed25519_pub), Some(pk.mldsa65_pub), true),
+            None => (None, None, item.pqc_signature.is_some()),
+        };
 
         let policy = DownloadVerifyPolicy {
             expected_sha256: Some(item.sha256.clone()),
+            require_sha256: true,
             pqc_signature: item.pqc_signature.clone(),
             expected_ed25519_pub_hex: ed_pub,
             expected_mldsa65_pub_b64: ml_pub,
@@ -1348,6 +1659,90 @@ impl EvoNetCore {
         detect_ocr_capabilities(&self.sidecar.sidecar_bin_dir(), &ollama_url, ent_connected).await
     }
 
+    /// Stage 3 Edge Vision: Analyze a scanned document image via EvoNet-Studio (`/api/vision/analyze`)
+    /// with strict P0 image extension allowlist & Enterprise Remote-Wipe enforcement.
+    pub async fn vision_analyze_document(
+        &self,
+        path: &Path,
+        auto_deskew: bool,
+        mask_visual_pii: bool,
+    ) -> Result<serde_json::Value, CoreError> {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !is_ocr_image_extension(&ext) {
+            return Err(CoreError::Message(format!(
+                "Định dạng '.{}' không được phép gửi tới Edge Vision (chỉ hỗ trợ ảnh PNG/JPG/WEBP/BMP/TIFF).",
+                ext
+            )));
+        }
+        if !self.enterprise.has_active_session() {
+            return Err(CoreError::Message(
+                "Cần kết nối EvoNet-Studio Enterprise để chạy Edge Vision phân tích tài liệu & bố cục.".to_string(),
+            ));
+        }
+        match self
+            .enterprise
+            .analyze_document_vision_via_studio(path, auto_deskew, mask_visual_pii)
+            .await
+        {
+            Ok(v) => Ok(v),
+            Err(EnterpriseError::RemoteWipeTriggered) => {
+                self.perform_remote_wipe()?;
+                Err(CoreError::Enterprise(EnterpriseError::RemoteWipeTriggered))
+            }
+            Err(e) => Err(CoreError::Enterprise(e)),
+        }
+    }
+
+    /// Stage 3 Edge Vision: Redact visual PII (faces, official red stamps, blue signatures, QR codes)
+    /// under Decree 13/2023/ND-CP via EvoNet-Studio (`/api/vision/redact-pii`).
+    pub async fn vision_redact_image_pii(
+        &self,
+        path: &Path,
+        mask_faces: bool,
+        mask_stamps: bool,
+        mask_signatures: bool,
+        mask_qr: bool,
+        method: &str,
+    ) -> Result<serde_json::Value, CoreError> {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !is_ocr_image_extension(&ext) {
+            return Err(CoreError::Message(format!(
+                "Định dạng '.{}' không được phép gửi tới Lá chắn Che PII Ảnh (chỉ hỗ trợ ảnh PNG/JPG/WEBP/BMP/TIFF).",
+                ext
+            )));
+        }
+        if !self.enterprise.has_active_session() {
+            return Err(CoreError::Message(
+                "Cần kết nối EvoNet-Studio Enterprise để chạy Lá chắn Che PII Hình Ảnh (NĐ 13).".to_string(),
+            ));
+        }
+        let clean_method = match method {
+            "gaussian" => "gaussian",
+            "box" => "box",
+            _ => "pixelate",
+        };
+        match self
+            .enterprise
+            .redact_image_pii_via_studio(path, mask_faces, mask_stamps, mask_signatures, mask_qr, clean_method)
+            .await
+        {
+            Ok(v) => Ok(v),
+            Err(EnterpriseError::RemoteWipeTriggered) => {
+                self.perform_remote_wipe()?;
+                Err(CoreError::Enterprise(EnterpriseError::RemoteWipeTriggered))
+            }
+            Err(e) => Err(CoreError::Enterprise(e)),
+        }
+    }
+
     /// Run Vietnamese OCR on a scanned PDF or image (Tier 1 Tesseract offline -> Tier 2 Ollama Vision LLM -> Tier 3 Enterprise Studio OCR).
     pub async fn ocr_document_file(
         &self,
@@ -1358,16 +1753,32 @@ impl EvoNetCore {
         let bin_dir = self.sidecar.sidecar_bin_dir();
         let ent_connected = self.current_mode() == AppMode::Enterprise && self.enterprise.has_active_session();
 
+        // P0: Enforce strict OCR file extension allowlist BEFORE any Enterprise Studio upload branch (blocks arbitrary file exfil like ~/.ssh/id_rsa!)
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "pdf" && !is_ocr_image_extension(&ext) {
+            return Err(CoreError::Message(format!(
+                "Định dạng '.{}' không được phép gửi tới OCR (chỉ hỗ trợ PDF và ảnh PNG/JPG/WEBP/BMP/TIFF).",
+                ext
+            )));
+        }
+
         let pref = preferred_engine.unwrap_or("auto");
         if pref == "enterprise_studio" {
             if !ent_connected {
                 return Err(CoreError::Message("Chưa kết nối EvoNet-Studio Enterprise để chạy Studio OCR.".to_string()));
             }
-            return self
-                .enterprise
-                .ocr_file_via_studio(path, true)
-                .await
-                .map_err(CoreError::Enterprise);
+            return match self.enterprise.ocr_file_via_studio(path, true).await {
+                Ok(v) => Ok(v),
+                Err(EnterpriseError::RemoteWipeTriggered) => {
+                    self.perform_remote_wipe()?;
+                    Err(CoreError::Enterprise(EnterpriseError::RemoteWipeTriggered))
+                }
+                Err(e) => Err(CoreError::Enterprise(e)),
+            };
         }
 
         // Try local offline OCR first (100% private on device)
@@ -1388,11 +1799,14 @@ impl EvoNetCore {
             Err(local_err) => {
                 // Graceful fallback to Enterprise Studio OCR when connected in Enterprise mode
                 if ent_connected && pref == "auto" {
-                    return self
-                        .enterprise
-                        .ocr_file_via_studio(path, true)
-                        .await
-                        .map_err(CoreError::Enterprise);
+                    return match self.enterprise.ocr_file_via_studio(path, true).await {
+                        Ok(v) => Ok(v),
+                        Err(EnterpriseError::RemoteWipeTriggered) => {
+                            self.perform_remote_wipe()?;
+                            Err(CoreError::Enterprise(EnterpriseError::RemoteWipeTriggered))
+                        }
+                        Err(e) => Err(CoreError::Enterprise(e)),
+                    };
                 }
                 Err(CoreError::Message(local_err))
             }
@@ -1406,14 +1820,22 @@ impl EvoNetCore {
         } else {
             None
         };
-        run_update_check(None, ent_url.as_deref(), signing_ready).await
+        let pinned_ent = ent_url
+            .as_deref()
+            .and_then(|u| self.enterprise.get_pinned_pqc_keys(u));
+        let pinned_refs = pinned_ent
+            .as_ref()
+            .map(|(ed, fp)| (ed.as_str(), fp.as_str()));
+        run_update_check_with_pins(None, ent_url.as_deref(), pinned_refs, signing_ready).await
     }
 
     // ------------------------------------------------------------------
     // Wave 3: Direct MS Word / Outlook / Zalo Work Local Office Bridge
     // ------------------------------------------------------------------
     pub fn runtime_config_snapshot(&self) -> LocalRuntimeConfig {
-        self.runtime_cfg.read().expect("cfg").clone()
+        let mut cfg = self.runtime_cfg.read().expect("cfg").clone();
+        cfg.llama_server_api_key = self.sidecar.current_api_key();
+        cfg
     }
 
     pub fn office_bridge_token(&self) -> String {
@@ -1474,6 +1896,12 @@ impl EvoNetCore {
     }
 }
 
+pub fn generate_random_hex_token(byte_len: usize) -> String {
+    let mut raw = vec![0u8; byte_len.clamp(16, 64)];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw);
+    hex::encode(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1501,5 +1929,118 @@ mod tests {
         let hits = core.search_local_rag("lam viec tu xa may ngay", 3).await.unwrap();
         assert!(!hits.is_empty());
         assert!(hits[0].text.contains("2 ngày mỗi tuần"));
+    }
+
+    #[tokio::test]
+    async fn test_p0_security_path_traversal_dlp_vault_office_and_enterprise_guards() {
+        let tmp = TempDir::new().unwrap();
+        let core = EvoNetCore::new(Some(tmp.path().to_path_buf())).unwrap();
+
+        // 1. Path traversal sanitization rejects .., /, \, drive letters
+        assert!(sanitize_single_path_component("../../.bashrc", "name").is_err());
+        assert!(sanitize_single_path_component("a/b.gguf", "name").is_err());
+        assert!(sanitize_single_path_component("C:\\evil.gguf", "name").is_err());
+        assert!(sanitize_single_path_component("valid-model.gguf", "name").is_ok());
+        assert!(sanitize_relative_subpath("../escape.onnx", "rel").is_err());
+        assert!(sanitize_relative_subpath("/etc/passwd", "rel").is_err());
+        assert!(sanitize_relative_subpath("onnx/model.onnx", "rel").is_ok());
+
+        // 2. Custom URL downloads require HTTPS + 64-char SHA-256
+        assert!(validate_custom_https_and_sha256("http://evil.example/llama.zip", Some(&"a".repeat(64))).is_err());
+        assert!(validate_custom_https_and_sha256("https://mirror.example/llama.zip", None).is_err());
+        assert!(validate_custom_https_and_sha256("https://mirror.example/llama.zip", Some(&"a".repeat(64))).is_ok());
+
+        // 3. Enterprise URL requires HTTPS for public remote hosts, allows LAN/loopback HTTP
+        assert!(enterprise::normalize_server_url("http://studio.public-corp.com").is_err());
+        assert!(enterprise::normalize_server_url("https://studio.public-corp.com").is_ok());
+        assert!(enterprise::normalize_server_url("http://127.0.0.1:17869").is_ok());
+        assert!(enterprise::normalize_server_url("http://192.168.1.50:8080").is_ok());
+
+        // 4. DLP catches zero-width & fullwidth CCCD/API-key evasion
+        let zws_cccd = "Số CCCD: 001\u{200B}092\u{200C}012345 và fullwidth ００１０９２０１２３４５";
+        let dlp_res = core.scan_dlp_preview(zws_cccd, false);
+        assert!(dlp_res.total_matches >= 2);
+        assert!(!dlp_res.sanitized_text.contains("001092012345"));
+
+        // 5. OCR rejects non-image/non-PDF files (blocks arbitrary file upload like ~/.ssh/id_rsa)
+        let fake_key = tmp.path().join("id_rsa");
+        std::fs::write(&fake_key, "PRIVATE KEY").unwrap();
+        let ocr_err = core.ocr_document_file(&fake_key, Some("enterprise_studio")).await;
+        assert!(ocr_err.is_err());
+
+        // 6. Office Bridge rejects Origin: null and wildcard chrome-extension://
+        assert!(!office_bridge::is_allowed_office_origin("null"));
+        assert!(!office_bridge::is_allowed_office_origin("chrome-extension://malicious-ext-id"));
+        assert!(office_bridge::is_allowed_office_origin("https://chat.zalo.me"));
+
+        // 7. Vault encrypts sessions.title, messages.citations_json, documents.name & office_bridge_token on disk
+        let sess = core.create_session("Hợp đồng M&A mật 500 tỷ", "qwen2.5:7b").unwrap();
+        let cit = vec![Citation {
+            index: 1,
+            doc_id: "d1".to_string(),
+            doc_name: "BaoCaoTaiChinhMat.pdf".to_string(),
+            location: "Trang 1".to_string(),
+            text: "Lợi nhuận bí mật 999 tỷ".to_string(),
+            score: 0.9,
+        }];
+        core.personal_storage
+            .append_message(&sess.id, "assistant", "Nội dung mật", None, &cit, None, 0)
+            .unwrap();
+        let db_bytes = std::fs::read(core.personal_storage.db_path()).unwrap();
+        let db_lossy = String::from_utf8_lossy(&db_bytes);
+        assert!(!db_lossy.contains("Hợp đồng M&A mật 500 tỷ"));
+        assert!(!db_lossy.contains("Lợi nhuận bí mật 999 tỷ"));
+        assert!(!db_lossy.contains(&core.office_bridge_token()));
+
+        // 8. LocalVaultCipher fails closed if evonet.db exists without recoverable DEK
+        let vault_dir = tmp.path().join("existing_vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        std::fs::write(vault_dir.join("evonet.db"), b"SQLite format 3\0").unwrap();
+        let dek_err = pqc::LocalVaultCipher::open_or_create(&vault_dir, "unit_test_missing_dek_profile");
+        assert!(dek_err.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_p1_mdm_policy_prepinning_personal_lock_and_offline_ttl_wipe() {
+        let tmp = TempDir::new().unwrap();
+        let mdm_file = tmp.path().join("mdm_policy.json");
+        let pin_ed = "ab".repeat(32);
+        let pin_ml = "cd".repeat(8);
+        std::fs::write(
+            &mdm_file,
+            serde_json::json!({
+                "server_url": "https://studio.corp.vn",
+                "pqc_ed25519_pub_hex": pin_ed,
+                "pqc_mldsa65_fingerprint": pin_ml,
+                "allow_personal_mode": false,
+                "max_offline_hours": 4
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let parsed_mdm = mdm::load_mdm_policy_from_path(&mdm_file);
+        assert!(parsed_mdm.is_some());
+        let core = EvoNetCore::new_with_mdm_policy(Some(tmp.path().join("core_data")), parsed_mdm).unwrap();
+
+        // 1. MDM PQC pin is pre-loaded before any network traffic!
+        let pinned = core
+            .enterprise
+            .get_pinned_pqc_keys("https://studio.corp.vn")
+            .expect("MDM PQC pin must be preloaded");
+        assert_eq!(pinned.0, pin_ed);
+        assert_eq!(pinned.1, pin_ml);
+
+        // 2. MDM allow_personal_mode = false blocks switching into Personal mode
+        let sw_err = core.switch_mode(AppMode::Personal);
+        assert!(sw_err.is_err());
+        assert_eq!(core.enterprise_max_offline_secs(), 4 * 3600);
+
+        // 3. Stale enterprise_last_verified_epoch (> max_offline_secs) triggers offline expiration
+        let stale_ts = chrono::Utc::now().timestamp() - (6 * 3600);
+        core.personal_storage
+            .set_setting("enterprise_last_verified_epoch", &stale_ts.to_string())
+            .unwrap();
+        assert!(core.is_enterprise_offline_expired());
     }
 }

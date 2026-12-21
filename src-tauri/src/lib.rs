@@ -23,6 +23,7 @@ pub fn run() {
     let initial_shortcut = core.state_summary().shortcut;
     let core_reaper = Arc::clone(&core);
     let core_office = Arc::clone(&core);
+    let core_heartbeat = Arc::clone(&core);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -49,6 +50,18 @@ pub fn run() {
                     evonet_core::office_bridge::DEFAULT_OFFICE_BRIDGE_PORT,
                 )
                 .await;
+            });
+            // 0C. P1 Enterprise Heartbeat & Offline TTL Enforcement (checks Remote Wipe every 5 minutes)
+            let app_hb = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+                interval.tick().await; // skip immediate tick at boot before UI mounts
+                loop {
+                    interval.tick().await;
+                    if let Ok(false) = core_heartbeat.enterprise_heartbeat().await {
+                        let _ = app_hb.emit("state:changed", core_heartbeat.state_summary());
+                    }
+                }
             });
             // 1. System Tray Menu (Quick switch Personal <-> Enterprise & Quick Copilot)
             let open_item = MenuItem::with_id(app, "open_main", "Mở EvoNet Desktop", true, None::<&str>)?;
@@ -102,7 +115,12 @@ pub fn run() {
                             }
                         }
                     }
-                    "quit" => app_handle.exit(0),
+                    "quit" => {
+                        if let Some(c) = app_handle.try_state::<SharedCore>() {
+                            let _ = c.sidecar.stop_llama_server();
+                        }
+                        app_handle.exit(0);
+                    }
                     _ => {}
                 })
                 .build(app)?;
@@ -181,6 +199,8 @@ pub fn run() {
             commands::download_curated_gguf,
             commands::get_ocr_capabilities,
             commands::ocr_document_file,
+            commands::vision_analyze_document,
+            commands::vision_redact_image_pii,
             commands::check_desktop_update,
             commands::install_signed_update,
             commands::get_office_bridge_status,

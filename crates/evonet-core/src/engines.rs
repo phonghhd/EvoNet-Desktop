@@ -182,6 +182,7 @@ pub struct LocalChatMessage {
 pub struct LocalRuntimeConfig {
     pub ollama_url: String,
     pub llama_server_url: String,
+    pub llama_server_api_key: Option<String>,
     pub mlx_server_url: String,
     pub sidecar_dir: PathBuf,
 }
@@ -191,6 +192,7 @@ impl LocalRuntimeConfig {
         Self {
             ollama_url: "http://127.0.0.1:11434".to_string(),
             llama_server_url: "http://127.0.0.1:18081".to_string(),
+            llama_server_api_key: None,
             mlx_server_url: "http://127.0.0.1:8080".to_string(),
             sidecar_dir: data_root.join("sidecars"),
         }
@@ -212,8 +214,8 @@ pub async fn probe_local_engines(
     let mlx_models = format!("{}/v1/models", cfg.mlx_server_url.trim_end_matches('/'));
     let (ollama_res, llama_ok, mlx_ok) = tokio::join!(
         probe_ollama(&client, &cfg.ollama_url),
-        probe_health(&client, &llama_health),
-        probe_health(&client, &mlx_models),
+        probe_health(&client, &llama_health, cfg.llama_server_api_key.as_deref()),
+        probe_health(&client, &mlx_models, None),
     );
 
     let (ollama_running, ollama_models) = match ollama_res {
@@ -252,8 +254,14 @@ async fn probe_ollama(client: &reqwest::Client, base_url: &str) -> Option<Vec<St
     Some(body.models.into_iter().map(|m| m.name).collect())
 }
 
-async fn probe_health(client: &reqwest::Client, url: &str) -> bool {
-    match client.get(url).send().await {
+async fn probe_health(client: &reqwest::Client, url: &str, bearer: Option<&str>) -> bool {
+    let mut req = client.get(url);
+    if let Some(tok) = bearer {
+        if !tok.is_empty() {
+            req = req.bearer_auth(tok);
+        }
+    }
+    match req.send().await {
         Ok(r) => r.status().is_success(),
         Err(_) => false,
     }
@@ -276,12 +284,12 @@ pub async fn stream_local_chat(
     if runtime == "ollama" {
         stream_ollama_chat(&client, &cfg.ollama_url, model, messages, temperature, tx).await
     } else {
-        let base = if runtime == "apple_mlx" {
-            &cfg.mlx_server_url
+        let (base, bearer) = if runtime == "apple_mlx" {
+            (&cfg.mlx_server_url, None)
         } else {
-            &cfg.llama_server_url
+            (&cfg.llama_server_url, cfg.llama_server_api_key.as_deref())
         };
-        stream_openai_compat_chat(&client, base, model, messages, temperature, tx).await
+        stream_openai_compat_chat(&client, base, bearer, model, messages, temperature, tx).await
     }
 }
 
@@ -367,6 +375,7 @@ async fn stream_ollama_chat(
 async fn stream_openai_compat_chat(
     client: &reqwest::Client,
     base_url: &str,
+    bearer_api_key: Option<&str>,
     model: &str,
     messages: &[LocalChatMessage],
     temperature: f32,
@@ -380,9 +389,13 @@ async fn stream_openai_compat_chat(
         "stream": true
     });
 
-    let resp = client
-        .post(&url)
-        .json(&payload)
+    let mut req = client.post(&url).json(&payload);
+    if let Some(tok) = bearer_api_key {
+        if !tok.is_empty() {
+            req = req.bearer_auth(tok);
+        }
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| EngineError::Connection(format!("Không kết nối được {}: {}", base_url, e)))?;

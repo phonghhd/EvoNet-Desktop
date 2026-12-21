@@ -51,3 +51,17 @@ npm run tauri:build
 ## 📄 Giấy phép (License)
 
 Phát hành theo giấy phép mã nguồn mở **[MIT License](./LICENSE)** — Copyright (c) 2026 Phong / EvoNet.
+
+---
+
+## 📊 Số Liệu Kiểm Định Thực Tế (Modal Server CPU — Zero-Mock)
+
+<!-- MODAL_BENCH_START -->
+*Kết quả biên dịch & kiểm định thực tế trên **Modal Server CPU** ngày `2026-12-20 18:48:42 UTC`:*
+
+| Hạng mục EvoNet Desktop (`evonet-core` Rust + Preact) | Kết quả đo thực tế | Ghi chú |
+|:---|:---|:---|
+| **Rust Workspace + `onnx-dynamic` (`cargo test`)** | **`34 tests PASSED`** (`53.41s`) | Bao gồm PQC FIPS 203/204, AES-256-GCM SQLite Vault, Edge DLP, MDM Policy |
+| **Frontend Production Bundle (Vite + Preact/TS)** | **`110.5 KB`** (`113,152 bytes`) | Dưới trần ngân sách `500 KB` |
+| **Live Rust ↔ Python FastAPI PQC E2EE Contract** | **`PASSED`** (`22.43s`) | Kiểm chứng tương thích bit-for-bit `ML-KEM-768 + ML-DSA-65` |
+<!-- MODAL_BENCH_END -->

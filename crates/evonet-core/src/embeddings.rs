@@ -76,11 +76,22 @@ pub struct EmbeddingBundleStatus {
     pub dim: usize,
 }
 
+#[cfg(feature = "onnx-dynamic")]
+struct CachedOnnxRuntime {
+    onnx_path: PathBuf,
+    tok_path: PathBuf,
+    _env: ort::environment::Environment,
+    tokenizer: tokenizers::Tokenizer,
+    session: ort::session::Session,
+}
+
 pub struct LocalEmbedder {
     models_root: PathBuf,
     preset: EmbeddingPresetSpec,
     ollama_url: String,
     ollama_embed_model: Option<String>,
+    #[cfg(feature = "onnx-dynamic")]
+    onnx_cache: std::sync::Mutex<Option<CachedOnnxRuntime>>,
 }
 
 impl LocalEmbedder {
@@ -90,11 +101,17 @@ impl LocalEmbedder {
             preset: get_embedding_preset(preset_id),
             ollama_url,
             ollama_embed_model: None,
+            #[cfg(feature = "onnx-dynamic")]
+            onnx_cache: std::sync::Mutex::new(None),
         }
     }
 
     pub fn set_preset(&mut self, preset_id: &str) {
         self.preset = get_embedding_preset(preset_id);
+        #[cfg(feature = "onnx-dynamic")]
+        if let Ok(mut g) = self.onnx_cache.lock() {
+            *g = None;
+        }
     }
 
     pub fn set_ollama_embed_model(&mut self, model: Option<String>) {
@@ -174,9 +191,10 @@ impl LocalEmbedder {
 
     async fn embed_single(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
         // 1. Native ONNX Runtime (bge-m3 / e5-small) when compiled with `onnx-dynamic` & bundle downloaded
+        // Uses cached `ort::session::Session` + `Tokenizer` (loads model once instead of per-query!).
         #[cfg(feature = "onnx-dynamic")]
         if let (Some(onnx_path), Some(tok_path)) = (self.find_onnx_path(), self.find_tokenizer_path()) {
-            if let Ok(vec) = run_onnx_embed(&onnx_path, &tok_path, text, &self.preset) {
+            if let Ok(vec) = run_onnx_embed_cached(&self.onnx_cache, &onnx_path, &tok_path, text, &self.preset) {
                 return Ok(vec);
             }
         }
@@ -267,7 +285,8 @@ impl LocalEmbedder {
 }
 
 #[cfg(feature = "onnx-dynamic")]
-fn run_onnx_embed(
+fn run_onnx_embed_cached(
+    cache: &std::sync::Mutex<Option<CachedOnnxRuntime>>,
     onnx_path: &Path,
     tok_path: &Path,
     text: &str,
@@ -276,9 +295,38 @@ fn run_onnx_embed(
     use ort::session::Session;
     use tokenizers::Tokenizer;
 
-    let tokenizer = Tokenizer::from_file(tok_path)
-        .map_err(|e| EmbedError::Runtime(format!("Tokenizer load error: {}", e)))?;
-    let encoding = tokenizer
+    let mut guard = cache
+        .lock()
+        .map_err(|_| EmbedError::Runtime("ONNX cache lock poisoned".to_string()))?;
+
+    let needs_load = match guard.as_ref() {
+        Some(rt) => rt.onnx_path != onnx_path || rt.tok_path != tok_path,
+        None => true,
+    };
+    if needs_load {
+        let env = ort::init()
+            .build()
+            .map_err(|e| EmbedError::Runtime(format!("ONNX Runtime init error: {}", e)))?;
+        let tokenizer = Tokenizer::from_file(tok_path)
+            .map_err(|e| EmbedError::Runtime(format!("Tokenizer load error: {}", e)))?;
+        let session = Session::builder(&env)
+            .map_err(|e| EmbedError::Runtime(e.to_string()))?
+            .commit_from_file(onnx_path)
+            .map_err(|e| EmbedError::Runtime(e.to_string()))?;
+        *guard = Some(CachedOnnxRuntime {
+            onnx_path: onnx_path.to_path_buf(),
+            tok_path: tok_path.to_path_buf(),
+            _env: env,
+            tokenizer,
+            session,
+        });
+    }
+
+    let rt = guard
+        .as_mut()
+        .ok_or_else(|| EmbedError::Runtime("ONNX runtime unavailable".to_string()))?;
+    let encoding = rt
+        .tokenizer
         .encode(text, true)
         .map_err(|e| EmbedError::Runtime(format!("Tokenize error: {}", e)))?;
     let max_len = preset.max_length.min(encoding.len().max(1));
@@ -291,42 +339,39 @@ fn run_onnx_embed(
         .collect();
     let seq_len = ids.len();
 
-    let session = Session::builder()
-        .map_err(|e| EmbedError::Runtime(e.to_string()))?
-        .commit_from_file(onnx_path)
-        .map_err(|e| EmbedError::Runtime(e.to_string()))?;
-
     let ids_arr = ort::value::Value::from_array(([1usize, seq_len], ids))
         .map_err(|e| EmbedError::Runtime(e.to_string()))?;
     let mask_arr = ort::value::Value::from_array(([1usize, seq_len], mask.clone()))
         .map_err(|e| EmbedError::Runtime(e.to_string()))?;
 
-    let outputs = session
-        .run(ort::inputs!["input_ids" => ids_arr, "attention_mask" => mask_arr]
-            .map_err(|e| EmbedError::Runtime(e.to_string()))?)
+    let outputs = rt
+        .session
+        .run(ort::inputs!["input_ids" => ids_arr, "attention_mask" => mask_arr])
         .map_err(|e| EmbedError::Runtime(e.to_string()))?;
 
-    let tensor = outputs[0]
+    let (shape, data) = outputs[0]
         .try_extract_tensor::<f32>()
         .map_err(|e| EmbedError::Runtime(e.to_string()))?;
-    let view = tensor.view();
-    let shape = view.shape();
     if shape.len() != 3 {
         return Err(EmbedError::Runtime("Unexpected ONNX output rank".to_string()));
     }
-    let hidden = shape[2];
+    let out_seq = usize::try_from(shape[1]).unwrap_or(0);
+    let hidden = usize::try_from(shape[2]).unwrap_or(0);
+    if out_seq == 0 || hidden == 0 || data.len() < out_seq.saturating_mul(hidden) {
+        return Err(EmbedError::Runtime("Invalid ONNX embedding tensor shape".to_string()));
+    }
+    let eff_seq = seq_len.min(out_seq);
     let mut pooled = vec![0.0f32; hidden];
     if preset.pooling == "cls" {
-        for d in 0..hidden {
-            pooled[d] = view[[0, 0, d]];
-        }
+        pooled.copy_from_slice(&data[..hidden]);
     } else {
         let mut denom = 0.0f32;
-        for t in 0..seq_len {
+        for t in 0..eff_seq {
             let m = mask[t] as f32;
             denom += m;
+            let row = &data[t * hidden..(t + 1) * hidden];
             for d in 0..hidden {
-                pooled[d] += view[[0, t, d]] * m;
+                pooled[d] += row[d] * m;
             }
         }
         if denom > 0.0 {

@@ -535,6 +535,74 @@ async fn post_ocr_extract(
     }
 }
 
+#[derive(Deserialize)]
+struct VisionAnalyzeReq {
+    path: String,
+    auto_deskew: Option<bool>,
+    mask_visual_pii: Option<bool>,
+}
+
+async fn post_vision_analyze(
+    State(core): State<SharedCore>,
+    Json(req): Json<VisionAnalyzeReq>,
+) -> impl IntoResponse {
+    let raw_path = PathBuf::from(&req.path);
+    if raw_path
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    {
+        return err_json(StatusCode::FORBIDDEN, "Từ chối đọc tệp ẩn hoặc đường dẫn nhạy cảm.");
+    }
+    match core
+        .vision_analyze_document(
+            &raw_path,
+            req.auto_deskew.unwrap_or(true),
+            req.mask_visual_pii.unwrap_or(false),
+        )
+        .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct VisionRedactReq {
+    path: String,
+    mask_faces: Option<bool>,
+    mask_stamps: Option<bool>,
+    mask_signatures: Option<bool>,
+    mask_qr: Option<bool>,
+    method: Option<String>,
+}
+
+async fn post_vision_redact_pii(
+    State(core): State<SharedCore>,
+    Json(req): Json<VisionRedactReq>,
+) -> impl IntoResponse {
+    let raw_path = PathBuf::from(&req.path);
+    if raw_path
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    {
+        return err_json(StatusCode::FORBIDDEN, "Từ chối đọc tệp ẩn hoặc đường dẫn nhạy cảm.");
+    }
+    match core
+        .vision_redact_image_pii(
+            &raw_path,
+            req.mask_faces.unwrap_or(true),
+            req.mask_stamps.unwrap_or(true),
+            req.mask_signatures.unwrap_or(true),
+            req.mask_qr.unwrap_or(false),
+            req.method.as_deref().unwrap_or("pixelate"),
+        )
+        .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 async fn get_updater_check(State(core): State<SharedCore>) -> impl IntoResponse {
     Json(core.check_desktop_update(false).await)
 }
@@ -650,9 +718,57 @@ const ALLOWED_LOCAL_ORIGINS: &[&str] = &[
     "http://127.0.0.1:5173",
 ];
 
+use std::sync::OnceLock;
+
+static EFFECTIVE_DEV_TOKEN: OnceLock<Option<String>> = OnceLock::new();
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn resolve_dev_token() -> Option<String> {
+    if std::env::var("EVONET_DEV_NO_AUTH")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    if let Ok(tok) = std::env::var("EVONET_DEV_TOKEN") {
+        let trimmed = tok.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    // Fail-closed: generate a random per-session dev token so local processes cannot hijack the dev bridge unauthenticated
+    let generated = format!("evn_dev_{}", evonet_core::generate_random_hex_token(24));
+    eprintln!(
+        "[EvoNet Dev Bridge] EVONET_DEV_TOKEN unset -> generated ephemeral token: {} (set EVONET_DEV_TOKEN or EVONET_DEV_NO_AUTH=1 to customize)",
+        generated
+    );
+    Some(generated)
+}
+
 async fn localhost_csrf_and_token_guard(req: Request, next: Next) -> Response {
     if req.method() == Method::OPTIONS {
         return next.run(req).await;
+    }
+    // 0. DNS rebinding protection: Host MUST be localhost / 127.0.0.1 / [::1]
+    if let Some(host_hdr) = req.headers().get("host").and_then(|v| v.to_str().ok()) {
+        let h = host_hdr.trim().to_ascii_lowercase();
+        let host_only = h
+            .strip_prefix('[')
+            .and_then(|s| s.split(']').next())
+            .unwrap_or_else(|| h.split(':').next().unwrap_or(""));
+        if !matches!(host_only, "127.0.0.1" | "localhost" | "::1") {
+            return err_json(StatusCode::FORBIDDEN, "Rejected non-loopback Host header (DNS rebinding protection).").into_response();
+        }
     }
     // 1. Block cross-site drive-by browser requests to 127.0.0.1:17420
     if let Some(sfs) = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
@@ -665,19 +781,16 @@ async fn localhost_csrf_and_token_guard(req: Request, next: Next) -> Response {
             return err_json(StatusCode::FORBIDDEN, "Disallowed Origin for EvoNet Dev Bridge.").into_response();
         }
     }
-    // 2. Enforce EVONET_DEV_TOKEN header when configured
-    if let Ok(expected_tok) = std::env::var("EVONET_DEV_TOKEN") {
-        let exp = expected_tok.trim();
-        if !exp.is_empty() {
-            let got = req
-                .headers()
-                .get("x-evonet-dev-token")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim())
-                .unwrap_or("");
-            if got != exp {
-                return err_json(StatusCode::UNAUTHORIZED, "Missing or invalid X-EvoNet-Dev-Token.").into_response();
-            }
+    // 2. Enforce constant-time X-EvoNet-Dev-Token authentication
+    if let Some(expected_tok) = EFFECTIVE_DEV_TOKEN.get_or_init(resolve_dev_token) {
+        let got = req
+            .headers()
+            .get("x-evonet-dev-token")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim())
+            .unwrap_or("");
+        if !ct_eq_bytes(got.as_bytes(), expected_tok.as_bytes()) {
+            return err_json(StatusCode::UNAUTHORIZED, "Missing or invalid X-EvoNet-Dev-Token.").into_response();
         }
     }
     next.run(req).await
@@ -729,6 +842,8 @@ async fn main() {
         .route("/api/model-hub/download-gguf", post(post_download_curated_gguf))
         .route("/api/ocr/capabilities", get(get_ocr_caps))
         .route("/api/ocr/extract", post(post_ocr_extract))
+        .route("/api/vision/analyze", post(post_vision_analyze))
+        .route("/api/vision/redact-pii", post(post_vision_redact_pii))
         .route("/api/updater/check", get(get_updater_check))
         .route("/api/office-bridge/status", get(get_office_bridge))
         .route("/api/office-bridge/rotate-token", post(post_office_bridge_rotate))

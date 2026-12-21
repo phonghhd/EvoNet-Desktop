@@ -102,6 +102,11 @@ export function App() {
   const [activeDownloads, setActiveDownloads] = useState<Record<string, DownloadProgressEvent>>({});
   const [ocrBusy, setOcrBusy] = useState(false);
   const [ocrLastResult, setOcrLastResult] = useState<OcrResult | null>(null);
+  const [visionFilePath, setVisionFilePath] = useState("");
+  const [visionMethod, setVisionMethod] = useState<"pixelate" | "gaussian" | "box">("pixelate");
+  const [visionBusy, setVisionBusy] = useState(false);
+  const [visionSummary, setVisionSummary] = useState("");
+  const [visionRedactedB64, setVisionRedactedB64] = useState("");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateInstalling, setUpdateInstalling] = useState(false);
@@ -583,14 +588,14 @@ export function App() {
             class="status-pill"
             title={
               state?.pqc?.enterprise_pqc_e2ee_active
-                ? `Vault AES-256-GCM + Kênh E2EE X25519/ML-KEM-768 (FP: ${state.pqc.studio_kem_fingerprint || ""}) + Chữ ký Ed25519/ML-DSA-65`
+                ? `Vault cục bộ AES-256-GCM • PQC E2EE X25519/ML-KEM-768 (DPO Feedback & PQC Tunnel, FP: ${state.pqc.studio_kem_fingerprint || ""}) • Chữ ký artifact Ed25519/ML-DSA-65 • Chat/RAG qua TLS`
                 : "Kho dữ liệu cục bộ mã hóa AES-256-GCM • Sẵn sàng NIST FIPS 203/204 PQC"
             }
           >
             <span class="led led-ok" />
             <span>
               {state?.pqc?.enterprise_pqc_e2ee_active
-                ? "🛡️ PQC E2EE FIPS 203/204"
+                ? "🛡️ Vault AES-256 • PQC Tunnel/Sig"
                 : "🔒 Vault AES-256 + PQC"}
             </span>
           </div>
@@ -1092,6 +1097,115 @@ export function App() {
                   <div style="font-size:11.5px;color:var(--ok);margin-top:6px;">
                     ✓ OCR gần nhất: <strong>{ocrLastResult.source_name}</strong> ({ocrLastResult.pages_processed} trang • {ocrLastResult.char_count} ký tự • {ocrLastResult.engine}
                     {ocrLastResult.dlp_masked ? ` • 🛡️ Đã che ${ocrLastResult.dlp_matches} PII NĐ13` : ""})
+                  </div>
+                )}
+              </div>
+
+              <div class="card">
+                <h3>👁️ Edge Vision: Che PII Hình Ảnh (NĐ 13/2023) &amp; Phân tích Bố cục Tài liệu</h3>
+                <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px;">
+                  Tự động nhận diện <strong>dấu đỏ hành chính, chữ ký mực xanh, bảng biểu, khuôn mặt</strong> và che mờ PII theo Nghị định 13 qua EvoNet-Studio Enterprise (kết nối có Bearer + Remote-Wipe).
+                </p>
+                <div style="display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap;align-items:center;">
+                  <input
+                    class="input"
+                    style="flex:1;min-width:220px;"
+                    placeholder="Đường dẫn ảnh CCCD / hợp đồng (.png / .jpg / .webp)"
+                    value={visionFilePath}
+                    onInput={(e) => setVisionFilePath((e.target as HTMLInputElement).value)}
+                  />
+                  {isTauriRuntime() && (
+                    <button
+                      class="btn btn-sm"
+                      onClick={async () => {
+                        try {
+                          const picked = await bridge.pickSolutionFile();
+                          if (picked) setVisionFilePath(picked);
+                        } catch (e) {
+                          notify(e instanceof Error ? e.message : String(e));
+                        }
+                      }}
+                    >
+                      📂 Chọn ảnh
+                    </button>
+                  )}
+                  <select
+                    class="select"
+                    value={visionMethod}
+                    onChange={(e) => setVisionMethod((e.target as HTMLSelectElement).value as "pixelate" | "gaussian" | "box")}
+                  >
+                    <option value="pixelate">Pixelate (Mosaic)</option>
+                    <option value="gaussian">Gaussian Blur</option>
+                    <option value="box">Che đen (Box)</option>
+                  </select>
+                  <button
+                    class="btn btn-sm"
+                    disabled={visionBusy || !visionFilePath.trim()}
+                    onClick={async () => {
+                      setVisionBusy(true);
+                      try {
+                        const res = await bridge.visionAnalyzeDocument(visionFilePath.trim(), true, true);
+                        const stamp = res.co_dau_do ? "Có dấu đỏ" : "Không dấu đỏ";
+                        const sig = res.co_chu_ky_xanh ? "Có chữ ký xanh" : "Không chữ ký xanh";
+                        const msg = `✓ Phân tích xong (${res.filename || "ảnh"}): Góc ${res.goc_nghieng_do ?? 0}° • ${stamp} • ${sig} • ${res.so_bang ?? 0} bảng • ${res.so_dong_bfs ?? 0} dòng`;
+                        setVisionSummary(msg);
+                        notify(msg);
+                      } catch (e) {
+                        notify(`Lỗi Edge Vision: ${e instanceof Error ? e.message : String(e)}`);
+                      } finally {
+                        setVisionBusy(false);
+                      }
+                    }}
+                  >
+                    🔍 Phân tích Bố cục
+                  </button>
+                  <button
+                    class="btn btn-sm btn-primary"
+                    disabled={visionBusy || !visionFilePath.trim()}
+                    onClick={async () => {
+                      setVisionBusy(true);
+                      try {
+                        const res = await bridge.visionRedactImagePii(visionFilePath.trim(), {
+                          maskFaces: true,
+                          maskStamps: true,
+                          maskSignatures: true,
+                          maskQr: false,
+                          method: visionMethod,
+                        });
+                        const bc = (res.bao_cao as Record<string, unknown>) || {};
+                        const b64 = typeof res.image_png_b64 === "string" ? res.image_png_b64 : "";
+                        setVisionRedactedB64(b64);
+                        const msg = `🛡️ Đã che ${bc.tong_so_vung_da_che ?? 0} vùng PII (${bc.tieu_chuan || "NĐ 13/2023"} • ${bc.thoi_gian_ms ?? 0} ms)`;
+                        setVisionSummary(msg);
+                        notify(msg);
+                      } catch (e) {
+                        notify(`Lỗi Che PII Ảnh: ${e instanceof Error ? e.message : String(e)}`);
+                      } finally {
+                        setVisionBusy(false);
+                      }
+                    }}
+                  >
+                    🛡️ Che PII NĐ 13
+                  </button>
+                </div>
+                {visionSummary && (
+                  <div style="font-size:12px;color:var(--ok);margin-top:6px;">{visionSummary}</div>
+                )}
+                {visionRedactedB64 && (
+                  <div style="margin-top:8px;display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap;">
+                    <img
+                      src={`data:image/png;base64,${visionRedactedB64}`}
+                      alt="Ảnh đã che PII NĐ 13"
+                      style="max-width:280px;max-height:200px;border-radius:8px;border:1px solid var(--border);"
+                    />
+                    <a
+                      class="btn btn-sm"
+                      href={`data:image/png;base64,${visionRedactedB64}`}
+                      download="evonet_redacted_nd13.png"
+                      style="text-decoration:none;"
+                    >
+                      ⬇️ Tải ảnh đã che (.png)
+                    </a>
                   </div>
                 )}
               </div>

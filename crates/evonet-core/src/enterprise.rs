@@ -128,21 +128,49 @@ pub struct OidcFlowHandle {
     pub code_verifier: String,
 }
 
-/// Strictly validate and normalize an Enterprise Studio server URL (allows https:// or local http:// for LAN/dev).
+fn is_local_or_private_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".local") || h.ends_with(".internal") || h.ends_with(".lan") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+            }
+        };
+    }
+    false
+}
+
+/// Strictly validate and normalize an Enterprise Studio server URL.
+/// Enforces `https://` for remote/public hosts while allowing `http://` on loopback & RFC-1918 LAN servers.
 pub fn normalize_server_url(raw: &str) -> Result<String, EnterpriseError> {
     let trimmed = raw.trim().trim_end_matches('/');
     let parsed = Url::parse(trimmed).map_err(|e| EnterpriseError::InvalidUrl(e.to_string()))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| EnterpriseError::InvalidUrl("Thiếu hostname".to_string()))?;
     match parsed.scheme() {
-        "https" | "http" => {}
+        "https" => {}
+        "http" => {
+            let allow_insecure = std::env::var("EVONET_ALLOW_INSECURE_HTTP")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
+            if !allow_insecure && !is_local_or_private_host(host) {
+                return Err(EnterpriseError::InvalidUrl(format!(
+                    "Kết nối máy chủ Enterprise từ xa '{}' bắt buộc dùng HTTPS (http:// chỉ cho phép trên localhost hoặc mạng nội bộ LAN).",
+                    host
+                )));
+            }
+        }
         other => {
             return Err(EnterpriseError::InvalidUrl(format!(
                 "Chỉ hỗ trợ http/https (nhận được '{}')",
                 other
             )));
         }
-    }
-    if parsed.host_str().is_none() {
-        return Err(EnterpriseError::InvalidUrl("Thiếu hostname".to_string()));
     }
     Ok(trimmed.to_string())
 }
@@ -263,12 +291,29 @@ impl EnterpriseClient {
         server_url: &str,
         doc: ServerPqcKemDocument,
     ) -> Result<bool, EnterpriseError> {
+        let norm_srv = normalize_server_url(server_url).unwrap_or_else(|_| server_url.to_string());
+        let existing_pin = self.pqc_pins.read().ok().and_then(|p| p.get(&norm_srv).cloned());
         if !doc.enabled {
+            if existing_pin.is_some() {
+                return Err(EnterpriseError::Server(
+                    422,
+                    format!(
+                        "CẢNH BÁO HẠ CẤP PQC (Downgrade Attack): Máy chủ '{}' đã ghim khóa hậu lượng tử nhưng phản hồi enabled=false.",
+                        norm_srv
+                    ),
+                ));
+            }
             return Ok(false);
         }
         let (Some(kem), Some(sig_pk), Some(signed_bundle)) =
             (&doc.kem, &doc.signing_public_key, &doc.signed_kem_bundle)
         else {
+            if existing_pin.is_some() {
+                return Err(EnterpriseError::Server(
+                    422,
+                    "Studio PQC KEM document thiếu chữ ký hoặc khóa công khai trong khi server đã được ghim PQC.".to_string(),
+                ));
+            }
             return Ok(false);
         };
         if verify_pqc_hybrid_envelope(signed_bundle, &sig_pk.ed25519_pub, &sig_pk.mldsa65_pub, "artifact").is_err() {
@@ -279,30 +324,49 @@ impl EnterpriseClient {
         }
         let signed_kid = signed_bundle.payload.get("key_id").and_then(|v| v.as_str()).unwrap_or("");
         let signed_mlkem = signed_bundle.payload.get("mlkem768_pub_b64").and_then(|v| v.as_str()).unwrap_or("");
-        if signed_kid != kem.key_id || signed_mlkem != kem.mlkem768_pub_b64 {
+        let signed_x25519 = signed_bundle.payload.get("x25519_pub_b64").and_then(|v| v.as_str()).unwrap_or("");
+        if signed_kid != kem.key_id
+            || signed_mlkem != kem.mlkem768_pub_b64
+            || (!signed_x25519.is_empty() && signed_x25519 != kem.x25519_pub_b64)
+            || signed_x25519.is_empty()
+        {
             return Err(EnterpriseError::Server(
                 422,
-                "Studio PQC KEM bundle payload mismatch against signed envelope.".to_string(),
+                "Studio PQC KEM bundle payload mismatch (key_id/mlkem768/x25519) against signed envelope.".to_string(),
+            ));
+        }
+
+        // Recompute ML-DSA-65 SHA-256 fingerprint directly from decoded public key bytes (NEVER trust unverified JSON string!)
+        let raw_ml_pk = B64_STD.decode(sig_pk.mldsa65_pub.trim()).map_err(|e| {
+            EnterpriseError::Server(422, format!("Malformed ML-DSA-65 public key base64: {}", e))
+        })?;
+        let computed_fp = hex::encode(Sha256::digest(&raw_ml_pk))[..16].to_ascii_lowercase();
+        let claimed_fp = sig_pk.mldsa65_fingerprint_sha256.trim().to_ascii_lowercase();
+        if !claimed_fp.is_empty() && claimed_fp != computed_fp {
+            return Err(EnterpriseError::Server(
+                422,
+                format!(
+                    "Studio PQC mldsa65_fingerprint_sha256 mismatch (claimed {}, computed {}).",
+                    claimed_fp, computed_fp
+                ),
             ));
         }
 
         // Enforce TOFU / MDM Key Pinning: reject silent key substitution (MITM defense)
-        let norm_srv = normalize_server_url(server_url).unwrap_or_else(|_| server_url.to_string());
         let got_ed = sig_pk.ed25519_pub.trim().to_ascii_lowercase();
-        let got_fp = sig_pk.mldsa65_fingerprint_sha256.trim().to_ascii_lowercase();
         if let Ok(mut pins) = self.pqc_pins.write() {
             if let Some((pin_ed, pin_fp)) = pins.get(&norm_srv) {
-                if pin_ed != &got_ed || (!pin_fp.is_empty() && !got_fp.is_empty() && pin_fp != &got_fp) {
+                if pin_ed != &got_ed || (!pin_fp.is_empty() && pin_fp != &computed_fp) {
                     return Err(EnterpriseError::Server(
                         422,
                         format!(
                             "CẢNH BÁO BẢO MẬT (PQC Key Pinning): Khóa hậu lượng tử của máy chủ '{}' đã thay đổi bất thường (kỳ vọng FP {}, nhận {}). Kiểm tra nguy cơ MITM hoặc xác nhận xoay khóa với IT Admin.",
-                            norm_srv, pin_fp, got_fp
+                            norm_srv, pin_fp, computed_fp
                         ),
                     ));
                 }
             } else if !got_ed.is_empty() {
-                pins.insert(norm_srv, (got_ed, got_fp));
+                pins.insert(norm_srv, (got_ed, computed_fp));
             }
         }
 
@@ -657,6 +721,23 @@ impl EnterpriseClient {
         Ok(())
     }
 
+    /// Synchronous local session & credential wipe (used by Remote Wipe without relying on network roundtrip).
+    pub fn clear_local_session(&self) {
+        if let Some(srv) = self.server_url() {
+            self.vault.delete_token(&Self::token_account_key(&srv));
+            self.clear_pqc_pin(&srv);
+        }
+        if let Ok(mut s) = self.server_url.write() {
+            *s = None;
+        }
+        if let Ok(mut b) = self.bootstrap_cache.write() {
+            *b = None;
+        }
+        if let Ok(mut p) = self.pqc_kem_cache.write() {
+            *p = None;
+        }
+    }
+
     /// P0: List corporate fine-tuned GGUF models & Air-Gapped ONNX embedding bundles hosted on Studio.
     pub async fn fetch_studio_artifacts(&self) -> Result<StudioArtifactsPayload, EnterpriseError> {
         let (srv, tok) = self.require_connection()?;
@@ -769,8 +850,9 @@ impl EnterpriseClient {
             false
         };
 
-        // Post-Quantum Hybrid (`Ed25519 + ML-DSA-65`) artifact signature verification when present
+        // Post-Quantum Hybrid (`Ed25519 + ML-DSA-65`) artifact signature verification (fail-closed when Studio PQC is active/pinned!)
         let mut pqc_verified = false;
+        let trusted_pk = self.cached_pqc_doc().and_then(|d| d.signing_public_key);
         if let Some(sig_b64) = header_pqc_sig_b64 {
             let raw_json = B64_STD.decode(&sig_b64).map_err(|e| {
                 let _ = std::fs::remove_file(&tmp_path);
@@ -780,32 +862,40 @@ impl EnterpriseClient {
                 let _ = std::fs::remove_file(&tmp_path);
                 EnterpriseError::Server(422, format!("Malformed X-EvoNet-Pqc-Signature JSON: {}", e))
             })?;
-            let trusted_pk = self
-                .cached_pqc_doc()
-                .and_then(|d| d.signing_public_key);
-            if let Some(pk) = trusted_pk {
-                if let Err(err) = verify_pqc_hybrid_envelope(&pqc_env, &pk.ed25519_pub, &pk.mldsa65_pub, "artifact") {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(EnterpriseError::Server(
-                        422,
-                        format!("Chữ ký hậu lượng tử PQC (Ed25519 + ML-DSA-65) không hợp lệ: {}", err),
-                    ));
-                }
-                let signed_sha = pqc_env
-                    .payload
-                    .get("sha256")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if signed_sha != actual_sha {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(EnterpriseError::Server(
-                        422,
-                        "SHA-256 đã ký trong chữ ký PQC không khớp tệp tải về. Đã hủy tệp.".to_string(),
-                    ));
-                }
-                pqc_verified = true;
+            let Some(pk) = trusted_pk else {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(EnterpriseError::Server(
+                    422,
+                    "Nhận được chữ ký PQC cho artifact nhưng chưa có khóa công khai PQC đã ghim của Studio để xác thực.".to_string(),
+                ));
+            };
+            if let Err(err) = verify_pqc_hybrid_envelope(&pqc_env, &pk.ed25519_pub, &pk.mldsa65_pub, "artifact") {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(EnterpriseError::Server(
+                    422,
+                    format!("Chữ ký hậu lượng tử PQC (Ed25519 + ML-DSA-65) không hợp lệ: {}", err),
+                ));
             }
+            let signed_sha = pqc_env
+                .payload
+                .get("sha256")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if signed_sha != actual_sha {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(EnterpriseError::Server(
+                    422,
+                    "SHA-256 đã ký trong chữ ký PQC không khớp tệp tải về. Đã hủy tệp.".to_string(),
+                ));
+            }
+            pqc_verified = true;
+        } else if trusted_pk.is_some() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(EnterpriseError::Server(
+                422,
+                "Thiếu header chữ ký hậu lượng tử X-EvoNet-Pqc-Signature từ máy chủ Studio đã bật PQC (fail-closed).".to_string(),
+            ));
         }
 
         std::fs::rename(&tmp_path, dest_path)
@@ -934,11 +1024,22 @@ impl EnterpriseClient {
         approve: bool,
         reason: &str,
     ) -> Result<serde_json::Value, EnterpriseError> {
+        let clean_id = approval_id.trim();
+        if clean_id.is_empty()
+            || clean_id.len() > 80
+            || !clean_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(EnterpriseError::InvalidUrl(
+                "Mã approval_id không hợp lệ (chỉ chấp nhận chữ cái, số, '_' và '-').".to_string(),
+            ));
+        }
         let (srv, tok) = self.require_connection()?;
         let action = if approve { "approve" } else { "reject" };
         let url = format!(
             "{}/api/enterprise/mcp/approvals/{}/{}",
-            srv, approval_id, action
+            srv, clean_id, action
         );
         let resp = self
             .apply_auth_and_device_headers(self.http.post(&url), &tok)
@@ -1099,7 +1200,10 @@ impl EnterpriseClient {
                 .open_json(&env, Some(&format!("pqc-tunnel-reply:{}", op)))
                 .map_err(|e| EnterpriseError::Server(422, format!("PQC reply decrypt failed: {}", e)))
         } else {
-            Ok(body.get("result").cloned().unwrap_or(body))
+            Err(EnterpriseError::Server(
+                422,
+                "Từ chối hạ cấp phản hồi PQC Tunnel về dạng plaintext (encrypted != true).".to_string(),
+            ))
         }
     }
 
@@ -1229,6 +1333,91 @@ impl EnterpriseClient {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize,
         })
+    }
+
+    /// Stage 3 Edge Vision: Upload a scanned document image to EvoNet-Studio (`POST /api/vision/analyze`)
+    /// for CDR sanitization, auto-deskew, BFS/ONNX document layout (red stamps, blue signatures, tables), and OCR.
+    pub async fn analyze_document_vision_via_studio(
+        &self,
+        file_path: &Path,
+        auto_deskew: bool,
+        mask_visual_pii: bool,
+    ) -> Result<serde_json::Value, EnterpriseError> {
+        let (srv, tok) = self.require_connection()?;
+        let raw = std::fs::read(file_path)
+            .map_err(|e| EnterpriseError::Network(format!("Không đọc được tệp ảnh Vision: {}", e)))?;
+        let fname = file_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "document.png".to_string());
+        let part = reqwest::multipart::Part::bytes(raw).file_name(fname);
+        let form = reqwest::multipart::Form::new()
+            .part("file", part)
+            .text("auto_deskew", if auto_deskew { "true" } else { "false" })
+            .text("mask_visual_pii", if mask_visual_pii { "true" } else { "false" });
+        let url = format!("{}/api/vision/analyze", srv);
+        let resp = self
+            .apply_auth_and_device_headers(self.http.post(&url), &tok)
+            .multipart(form)
+            .timeout(Duration::from_secs(90))
+            .send()
+            .await
+            .map_err(|e| EnterpriseError::Network(e.to_string()))?;
+        self.check_remote_wipe(&resp)?;
+        if !resp.status().is_success() {
+            let code = resp.status().as_u16();
+            let detail = resp.text().await.unwrap_or_default();
+            return Err(EnterpriseError::Server(code, detail));
+        }
+        resp.json()
+            .await
+            .map_err(|e| EnterpriseError::Network(e.to_string()))
+    }
+
+    /// Stage 3 Edge Vision: Redact faces, official red stamps, blue signatures, and QR codes on an image
+    /// under Decree 13/2023/ND-CP via EvoNet-Studio (`POST /api/vision/redact-pii`).
+    pub async fn redact_image_pii_via_studio(
+        &self,
+        file_path: &Path,
+        mask_faces: bool,
+        mask_stamps: bool,
+        mask_signatures: bool,
+        mask_qr: bool,
+        method: &str,
+    ) -> Result<serde_json::Value, EnterpriseError> {
+        let (srv, tok) = self.require_connection()?;
+        let raw = std::fs::read(file_path)
+            .map_err(|e| EnterpriseError::Network(format!("Không đọc được tệp ảnh PII: {}", e)))?;
+        let fname = file_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "card.png".to_string());
+        let part = reqwest::multipart::Part::bytes(raw).file_name(fname);
+        let form = reqwest::multipart::Form::new()
+            .part("file", part)
+            .text("mask_faces", if mask_faces { "true" } else { "false" })
+            .text("mask_stamps", if mask_stamps { "true" } else { "false" })
+            .text("mask_signatures", if mask_signatures { "true" } else { "false" })
+            .text("mask_qr", if mask_qr { "true" } else { "false" })
+            .text("method", method.to_string())
+            .text("response_format", "json");
+        let url = format!("{}/api/vision/redact-pii", srv);
+        let resp = self
+            .apply_auth_and_device_headers(self.http.post(&url), &tok)
+            .multipart(form)
+            .timeout(Duration::from_secs(90))
+            .send()
+            .await
+            .map_err(|e| EnterpriseError::Network(e.to_string()))?;
+        self.check_remote_wipe(&resp)?;
+        if !resp.status().is_success() {
+            let code = resp.status().as_u16();
+            let detail = resp.text().await.unwrap_or_default();
+            return Err(EnterpriseError::Server(code, detail));
+        }
+        resp.json()
+            .await
+            .map_err(|e| EnterpriseError::Network(e.to_string()))
     }
 
     /// Wave 2: Build authenticated download URL + headers for streaming Enterprise Studio artifacts via `DownloadManager`.
