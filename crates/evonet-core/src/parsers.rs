@@ -285,11 +285,9 @@ fn parse_docx(
                         current_row.push(current_cell.trim().replace('|', "\\|"));
                         current_cell.clear();
                     }
-                    "tr" if in_table => {
-                        if !current_row.is_empty() {
-                            table_rows.push(current_row.clone());
-                            current_row.clear();
-                        }
+                    "tr" if in_table && !current_row.is_empty() => {
+                        table_rows.push(current_row.clone());
+                        current_row.clear();
                     }
                     "tbl" if in_table => {
                         if !table_rows.is_empty() {

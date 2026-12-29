@@ -7,6 +7,7 @@
 //! - Fail-closed cryptographic verification: streaming `SHA-256` + optional `pqc-hybrid-v4` (`Ed25519 + ML-DSA-65`)
 
 use crate::pqc::{verify_pqc_hybrid_envelope, PqcHybridEnvelope};
+pub use crate::types::OnnxRuntimeBinarySpec;
 use crate::types::{CuratedGgufSpec, DownloadProgressEvent, HardwareProfile, LlamaServerBinarySpec};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
@@ -23,6 +24,9 @@ use zip::ZipArchive;
 
 /// Default pinned `llama.cpp` prebuilt release tag (can be overridden by `EVONET_LLAMA_CPP_TAG` or Enterprise mirror).
 pub const DEFAULT_LLAMA_CPP_RELEASE_TAG: &str = "b5145";
+
+/// Default pinned ONNX Runtime prebuilt release version (can be overridden by `EVONET_ONNXRUNTIME_VERSION`).
+pub const DEFAULT_ONNXRUNTIME_VERSION: &str = "1.20.1";
 
 /// Curated Vietnamese-ready direct GGUF catalog (runs 100% offline via Managed `llama-server`).
 pub fn curated_gguf_catalog() -> Vec<CuratedGgufSpec> {
@@ -156,6 +160,138 @@ pub fn llama_server_binary_spec_for_host(hw: &HardwareProfile) -> LlamaServerBin
             size_mb_approx: 26,
         },
     }
+}
+
+/// Resolve the recommended official prebuilt `onnxruntime` runtime archive for the detected host OS/Arch.
+pub fn onnxruntime_binary_spec_for_host(hw: &HardwareProfile) -> OnnxRuntimeBinarySpec {
+    let ver = std::env::var("EVONET_ONNXRUNTIME_VERSION")
+        .ok()
+        .map(|s| s.trim().trim_start_matches('v').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_ONNXRUNTIME_VERSION.to_string());
+    let base = format!(
+        "https://github.com/microsoft/onnxruntime/releases/download/v{}",
+        ver
+    );
+
+    match (hw.os.as_str(), hw.arch.as_str()) {
+        ("macos", "aarch64") => OnnxRuntimeBinarySpec {
+            id: format!("onnxruntime-osx-arm64-{}", ver),
+            platform_label: "macOS Apple Silicon (arm64)".to_string(),
+            os: hw.os.clone(),
+            arch: hw.arch.clone(),
+            version: ver.clone(),
+            archive_format: "tgz".to_string(),
+            download_url: format!("{}/onnxruntime-osx-arm64-{}.tgz", base, ver),
+            expected_sha256: None,
+            dylib_name: "libonnxruntime.dylib".to_string(),
+            size_mb_approx: 14,
+        },
+        ("macos", _) => OnnxRuntimeBinarySpec {
+            id: format!("onnxruntime-osx-x86_64-{}", ver),
+            platform_label: "macOS Intel (x86_64)".to_string(),
+            os: hw.os.clone(),
+            arch: hw.arch.clone(),
+            version: ver.clone(),
+            archive_format: "tgz".to_string(),
+            download_url: format!("{}/onnxruntime-osx-x86_64-{}.tgz", base, ver),
+            expected_sha256: None,
+            dylib_name: "libonnxruntime.dylib".to_string(),
+            size_mb_approx: 14,
+        },
+        ("windows", "aarch64") => OnnxRuntimeBinarySpec {
+            id: format!("onnxruntime-win-arm64-{}", ver),
+            platform_label: "Windows ARM64".to_string(),
+            os: hw.os.clone(),
+            arch: hw.arch.clone(),
+            version: ver.clone(),
+            archive_format: "zip".to_string(),
+            download_url: format!("{}/onnxruntime-win-arm64-{}.zip", base, ver),
+            expected_sha256: None,
+            dylib_name: "onnxruntime.dll".to_string(),
+            size_mb_approx: 16,
+        },
+        ("windows", _) => OnnxRuntimeBinarySpec {
+            id: format!("onnxruntime-win-x64-{}", ver),
+            platform_label: "Windows x64".to_string(),
+            os: hw.os.clone(),
+            arch: hw.arch.clone(),
+            version: ver.clone(),
+            archive_format: "zip".to_string(),
+            download_url: format!("{}/onnxruntime-win-x64-{}.zip", base, ver),
+            expected_sha256: None,
+            dylib_name: "onnxruntime.dll".to_string(),
+            size_mb_approx: 16,
+        },
+        (_, "aarch64") => OnnxRuntimeBinarySpec {
+            id: format!("onnxruntime-linux-aarch64-{}", ver),
+            platform_label: "Linux ARM64".to_string(),
+            os: hw.os.clone(),
+            arch: hw.arch.clone(),
+            version: ver.clone(),
+            archive_format: "tgz".to_string(),
+            download_url: format!("{}/onnxruntime-linux-aarch64-{}.tgz", base, ver),
+            expected_sha256: None,
+            dylib_name: "libonnxruntime.so".to_string(),
+            size_mb_approx: 15,
+        },
+        _ => OnnxRuntimeBinarySpec {
+            id: format!("onnxruntime-linux-x64-{}", ver),
+            platform_label: "Linux x86_64".to_string(),
+            os: hw.os.clone(),
+            arch: hw.arch.clone(),
+            version: ver.clone(),
+            archive_format: "tgz".to_string(),
+            download_url: format!("{}/onnxruntime-linux-x64-{}.tgz", base, ver),
+            expected_sha256: None,
+            dylib_name: "libonnxruntime.so".to_string(),
+            size_mb_approx: 15,
+        },
+    }
+}
+
+/// Fail-closed streaming SHA-256 verification for a local file (e.g. downloaded ONNX Runtime archive or dylib).
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, String> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Mã SHA-256 dự kiến không hợp lệ (bắt buộc đúng 64 ký tự hex).".to_string());
+    }
+    let mut file = File::open(path).map_err(|e| {
+        format!(
+            "Không mở được tệp '{}' để kiểm tra SHA-256: {}",
+            path.display(),
+            e
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            format!(
+                "Lỗi đọc tệp '{}' khi tính SHA-256: {}",
+                path.display(),
+                e
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hex::encode(hasher.finalize());
+    let mut diff = 0u8;
+    for (a, b) in actual.bytes().zip(expected.bytes()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err(format!(
+            "SHA-256 không khớp cho '{}': dự kiến {}..., thực tế {}...",
+            path.display(),
+            &expected[..12],
+            &actual[..12]
+        ));
+    }
+    Ok(actual)
 }
 
 /// Optional cryptographic verification policy for a downloaded file.
@@ -834,96 +970,146 @@ pub fn extract_llama_server_from_zip(
     })
 }
 
-fn extract_llama_server_from_targz(
+pub fn extract_llama_server_from_targz(
     targz_path: &Path,
     dest_bin_dir: &Path,
     binary_name: &str,
 ) -> Result<PathBuf, String> {
-    // Pre-inspect archive listing BEFORE extracting to block Tar-Slip, symlinks/hardlinks & tar bombs!
-    let list_out = std::process::Command::new("tar")
-        .args(["-tvzf"])
-        .arg(targz_path)
-        .output()
-        .map_err(|e| format!("Không gọi được lệnh tar để kiểm tra gói: {}", e))?;
-    if !list_out.status.success() {
-        return Err("Kiểm tra cấu trúc gói .tar.gz thất bại.".to_string());
-    }
-    let listing = String::from_utf8_lossy(&list_out.stdout);
-    let mut total_size: u64 = 0;
-    for line in listing.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let first_char = trimmed.chars().next().unwrap_or('?');
-        if first_char == 'l' || first_char == 'h' || first_char == 'b' || first_char == 'c' || first_char == 'p' {
-            return Err(format!("Từ chối tệp đặc biệt/symlink nguy hiểm trong .tar.gz: {}", trimmed));
-        }
-        // Standard `tar -tvzf` columns: perms owner/group size date time path
-        let cols: Vec<&str> = trimmed.split_whitespace().collect();
-        if cols.len() >= 6 {
-            if let Ok(sz) = cols[2].parse::<u64>() {
-                total_size = total_size.saturating_add(sz);
-                if total_size > MAX_SIDECAR_EXTRACT_BYTES {
-                    return Err("Gói .tar.gz vượt quá giới hạn dung lượng giải nén an toàn (256 MB).".to_string());
-                }
-            }
-            let member_path = cols[5..].join(" ");
-            if member_path.contains("..") || member_path.starts_with('/') || member_path.contains('\\') {
-                return Err(format!("Từ chối đường dẫn nguy hiểm (Tar-Slip) trong .tar.gz: {}", member_path));
-            }
-        }
-    }
+    extract_llama_server_from_targz_with_limit(
+        targz_path,
+        dest_bin_dir,
+        binary_name,
+        MAX_SIDECAR_EXTRACT_BYTES,
+    )
+}
 
-    let stage = dest_bin_dir.join(format!(".extract_{}", Uuid::new_v4().simple()));
-    fs::create_dir_all(&stage).map_err(|e| format!("Không tạo được thư mục tạm giải nén: {}", e))?;
-    let status = std::process::Command::new("tar")
-        .args(["--no-same-owner", "--no-same-permissions", "-xzf"])
-        .arg(targz_path)
-        .arg("-C")
-        .arg(&stage)
-        .status()
-        .map_err(|e| format!("Không gọi được lệnh tar để giải nén: {}", e))?;
-    if !status.success() {
-        let _ = fs::remove_dir_all(&stage);
-        return Err("Giải nén .tar.gz thất bại.".to_string());
-    }
+fn extract_llama_server_from_targz_with_limit(
+    targz_path: &Path,
+    dest_bin_dir: &Path,
+    binary_name: &str,
+    max_extract_bytes: u64,
+) -> Result<PathBuf, String> {
+    let f = File::open(targz_path)
+        .map_err(|e| format!("Không mở được gói .tar.gz llama-server: {}", e))?;
+    let gz = flate2::read::GzDecoder::new(f);
+    let mut archive = tar::Archive::new(gz);
+    archive.set_preserve_permissions(false);
+    archive.set_preserve_mtime(false);
+    archive.set_unpack_xattrs(false);
+
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("Gói .tar.gz llama-server bị hỏng hoặc không hợp lệ: {}", e))?;
 
     let mut found_bin: Option<PathBuf> = None;
-    let mut stack = vec![stage.clone()];
-    while let Some(dir) = stack.pop() {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&p) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
-                if meta.is_dir() {
-                    stack.push(p);
-                } else if meta.is_file() {
-                    if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                        if is_safe_archive_member(fname).is_some() && is_llama_runtime_asset(fname, binary_name) {
-                            let target = dest_bin_dir.join(fname);
-                            let _ = fs::copy(&p, &target);
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                let mode = if fname.eq_ignore_ascii_case(binary_name) { 0o755 } else { 0o644 };
-                                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode));
-                            }
-                            if fname.eq_ignore_ascii_case(binary_name) {
-                                found_bin = Some(target);
-                            }
-                        }
-                    }
-                }
+    let mut total_extracted: u64 = 0;
+
+    for entry_res in entries {
+        let entry = entry_res
+            .map_err(|e| format!("Lỗi đọc mục trong gói .tar.gz: {}", e))?;
+        let entry_type = entry.header().entry_type();
+
+        // Block symlinks, hardlinks, device nodes, FIFOs portably across Linux/macOS/Windows!
+        if entry_type.is_symlink()
+            || entry_type.is_hard_link()
+            || entry_type.is_character_special()
+            || entry_type.is_block_special()
+            || entry_type.is_fifo()
+        {
+            return Err(format!(
+                "Từ chối tệp đặc biệt/symlink nguy hiểm trong .tar.gz ({:?}).",
+                entry_type
+            ));
+        }
+
+        // Inspect raw entry path bytes BEFORE normalization to catch `..`, `/...`, `\`
+        let raw_bytes = entry.path_bytes();
+        let raw_name = String::from_utf8_lossy(&raw_bytes).into_owned();
+        if raw_name.contains('\0')
+            || raw_name.starts_with('/')
+            || raw_name.starts_with('\\')
+            || raw_name.contains('\\')
+            || raw_name.split('/').any(|seg| seg == "..")
+        {
+            return Err(format!(
+                "Từ chối đường dẫn nguy hiểm (Tar-Slip) trong .tar.gz: {}",
+                raw_name
+            ));
+        }
+
+        if entry_type.is_dir() {
+            continue;
+        }
+        if !entry_type.is_file() {
+            continue;
+        }
+
+        let Some(safe_fname) = is_safe_archive_member(&raw_name) else {
+            return Err(format!(
+                "Từ chối đường dẫn nguy hiểm (Tar-Slip) trong .tar.gz: {}",
+                raw_name
+            ));
+        };
+
+        // Check declared header size as early bomb guard
+        if let Ok(header_sz) = entry.header().size() {
+            if total_extracted.saturating_add(header_sz) > max_extract_bytes {
+                return Err(format!(
+                    "Gói .tar.gz vượt quá giới hạn dung lượng giải nén an toàn ({} MB).",
+                    max_extract_bytes / (1024 * 1024)
+                ));
             }
         }
+
+        if !is_llama_runtime_asset(&safe_fname, binary_name) {
+            // Still bound-check uncompressed stream bytes to defeat tar bombs hidden in non-runtime files
+            let remaining = max_extract_bytes.saturating_sub(total_extracted);
+            let mut limited = entry.take(remaining.saturating_add(1));
+            let skipped = std::io::copy(&mut limited, &mut std::io::sink())
+                .map_err(|e| format!("Lỗi đọc mục '{}' trong .tar.gz: {}", safe_fname, e))?;
+            total_extracted = total_extracted.saturating_add(skipped);
+            if total_extracted > max_extract_bytes {
+                return Err(format!(
+                    "Gói .tar.gz vượt quá giới hạn dung lượng giải nén an toàn ({} MB).",
+                    max_extract_bytes / (1024 * 1024)
+                ));
+            }
+            continue;
+        }
+
+        let target = dest_bin_dir.join(&safe_fname);
+        let mut out = File::create(&target)
+            .map_err(|e| format!("Không ghi được tệp '{}': {}", safe_fname, e))?;
+        let remaining = max_extract_bytes.saturating_sub(total_extracted);
+        let mut limited = entry.take(remaining.saturating_add(1));
+        let copied = std::io::copy(&mut limited, &mut out)
+            .map_err(|e| format!("Lỗi giải nén '{}': {}", safe_fname, e))?;
+        total_extracted = total_extracted.saturating_add(copied);
+        if total_extracted > max_extract_bytes {
+            drop(out);
+            let _ = fs::remove_file(&target);
+            return Err(format!(
+                "Gói .tar.gz vượt quá giới hạn dung lượng giải nén an toàn ({} MB).",
+                max_extract_bytes / (1024 * 1024)
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if safe_fname.eq_ignore_ascii_case(binary_name) {
+                0o755
+            } else {
+                0o644
+            };
+            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode));
+        }
+
+        if safe_fname.eq_ignore_ascii_case(binary_name) {
+            found_bin = Some(target);
+        }
     }
-    let _ = fs::remove_dir_all(&stage);
+
     found_bin.ok_or_else(|| format!("Không tìm thấy '{}' trong gói .tar.gz.", binary_name))
 }
 
@@ -1060,5 +1246,124 @@ mod tests {
         }
         let err = extract_llama_server_from_zip(&evil_zip, &bin_dir, "llama-server").unwrap_err();
         assert!(err.contains("Zip-Slip"));
+    }
+
+    #[test]
+    fn test_pure_rust_targz_extraction_and_traversal_symlink_bomb_guards() {
+        use flate2::{write::GzEncoder, Compression};
+
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        // 1. Valid .tar.gz extracts llama-server + shared lib portably
+        let good_tgz = tmp.path().join("llama-good.tar.gz");
+        {
+            let f = File::create(&good_tgz).unwrap();
+            let enc = GzEncoder::new(f, Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let bin_bytes = b"#!/bin/sh\necho ok\n";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(bin_bytes.len() as u64);
+            hdr.set_mode(0o755);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, "build/bin/llama-server", &bin_bytes[..]).unwrap();
+
+            let lib_bytes = b"ELF_LIB_BYTES";
+            let mut lhdr = tar::Header::new_gnu();
+            lhdr.set_size(lib_bytes.len() as u64);
+            lhdr.set_mode(0o644);
+            lhdr.set_cksum();
+            tar.append_data(&mut lhdr, "build/bin/libggml.so.0", &lib_bytes[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let extracted = extract_llama_server_from_targz(&good_tgz, &bin_dir, "llama-server").unwrap();
+        assert!(extracted.is_file());
+        assert!(bin_dir.join("libggml.so.0").is_file());
+
+        // 2. Traversal (`../evil`) in raw tar header MUST be rejected!
+        let trav_tgz = tmp.path().join("traversal.tar.gz");
+        {
+            let f = File::create(&trav_tgz).unwrap();
+            let enc = GzEncoder::new(f, Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let data = b"pwned";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.as_gnu_mut().unwrap().name[..14].copy_from_slice(b"../../etc/evil");
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tar.append(&hdr, &data[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let trav_err = extract_llama_server_from_targz(&trav_tgz, &bin_dir, "llama-server").unwrap_err();
+        assert!(trav_err.contains("Tar-Slip"));
+
+        // 3. Symlink entry inside .tar.gz MUST be rejected!
+        let sym_tgz = tmp.path().join("symlink.tar.gz");
+        {
+            let f = File::create(&sym_tgz).unwrap();
+            let enc = GzEncoder::new(f, Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_mode(0o777);
+            tar.append_link(&mut hdr, "llama-server", "/etc/passwd").unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let sym_err = extract_llama_server_from_targz(&sym_tgz, &bin_dir, "llama-server").unwrap_err();
+        assert!(sym_err.contains("symlink"));
+
+        // 4. Uncompressed tar bomb exceeding cap MUST be rejected!
+        let bomb_tgz = tmp.path().join("bomb.tar.gz");
+        {
+            let f = File::create(&bomb_tgz).unwrap();
+            let enc = GzEncoder::new(f, Compression::fast());
+            let mut tar = tar::Builder::new(enc);
+            let big_zeros = vec![0u8; 2 * 1024 * 1024];
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(big_zeros.len() as u64);
+            hdr.set_mode(0o755);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, "llama-server", &big_zeros[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let bomb_err = extract_llama_server_from_targz_with_limit(
+            &bomb_tgz,
+            &bin_dir,
+            "llama-server",
+            1024 * 1024, // 1 MB cap vs 2 MB payload
+        )
+        .unwrap_err();
+        assert!(bomb_err.contains("giới hạn"));
+    }
+
+    #[test]
+    fn test_onnxruntime_binary_spec_and_verify_file_sha256() {
+        let hw = crate::engines::detect_hardware_profile();
+        let spec = onnxruntime_binary_spec_for_host(&hw);
+        assert!(spec.download_url.starts_with("https://github.com/microsoft/onnxruntime/releases/"));
+        assert!(!spec.dylib_name.is_empty());
+
+        let tmp = TempDir::new().unwrap();
+        let sample = tmp.path().join("libonnxruntime.so");
+        let payload = b"ONNXRUNTIME_ARCHIVE_SAMPLE_BYTES_V1";
+        fs::write(&sample, payload).unwrap();
+        let expected = hex::encode(Sha256::digest(payload));
+
+        // 1. Valid SHA-256 succeeds (case-insensitive)
+        let verified = verify_file_sha256(&sample, &expected.to_ascii_uppercase()).unwrap();
+        assert_eq!(verified, expected);
+
+        // 2. Wrong SHA-256 fails closed
+        let mismatch = verify_file_sha256(&sample, &"f".repeat(64)).unwrap_err();
+        assert!(mismatch.contains("SHA-256"));
+
+        // 3. Malformed hex fails closed
+        assert!(verify_file_sha256(&sample, "not-a-sha256").is_err());
+
+        // 4. Missing file fails closed
+        assert!(verify_file_sha256(&tmp.path().join("missing.so"), &expected).is_err());
     }
 }

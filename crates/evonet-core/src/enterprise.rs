@@ -24,7 +24,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, RwLock,
+};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -216,10 +219,48 @@ pub fn parse_deep_link(raw_uri: &str) -> Result<DeepLinkAction, EnterpriseError>
     }
 }
 
+const MAX_STUDIO_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
+
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() || ab.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn read_bounded_upload_file(file_path: &Path, label: &str) -> Result<Vec<u8>, EnterpriseError> {
+    let meta = std::fs::metadata(file_path)
+        .map_err(|e| EnterpriseError::Network(format!("Không đọc được {}: {}", label, e)))?;
+    if !meta.is_file() {
+        return Err(EnterpriseError::Server(
+            400,
+            format!("Đường dẫn {} không phải tệp hợp lệ.", label),
+        ));
+    }
+    if meta.len() > MAX_STUDIO_UPLOAD_BYTES {
+        return Err(EnterpriseError::Server(
+            413,
+            format!(
+                "Tệp {} vượt quá giới hạn tối đa 50 MB ({:.1} MB).",
+                label,
+                (meta.len() as f64) / (1024.0 * 1024.0)
+            ),
+        ));
+    }
+    std::fs::read(file_path)
+        .map_err(|e| EnterpriseError::Network(format!("Không đọc được {}: {}", label, e)))
+}
+
 /// Generate PKCE S256 `(code_verifier, code_challenge)` per RFC 7636.
 pub fn generate_pkce_pair() -> (String, String) {
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
     let verifier = URL_SAFE_NO_PAD.encode(bytes);
     let digest = Sha256::digest(verifier.as_bytes());
     let challenge = URL_SAFE_NO_PAD.encode(digest);
@@ -283,6 +324,14 @@ impl EnterpriseClient {
             if let Ok(mut pins) = self.pqc_pins.write() {
                 pins.remove(&norm);
             }
+        }
+    }
+
+    /// Clear both the in-memory TOFU PQC key pin and cached server PQC KEM document for `server_url`.
+    pub fn clear_pqc_pin_and_cache(&self, server_url: &str) {
+        self.clear_pqc_pin(server_url);
+        if let Ok(mut cache) = self.pqc_kem_cache.write() {
+            *cache = None;
         }
     }
 
@@ -397,9 +446,9 @@ impl EnterpriseClient {
             .json()
             .await
             .map_err(|e| EnterpriseError::Network(e.to_string()))?;
-        if doc.enabled {
-            self.verify_and_cache_pqc_doc(&norm, doc.clone())?;
-        }
+        // P0-11: ALWAYS invoke verify_and_cache_pqc_doc unconditionally (even when enabled=false)
+        // so PQC downgrade detection triggers on pinned servers!
+        self.verify_and_cache_pqc_doc(&norm, doc.clone())?;
         Ok(doc)
     }
 
@@ -510,6 +559,7 @@ impl EnterpriseClient {
         let resp = self
             .http
             .post(&url)
+            .timeout(Duration::from_secs(15))
             .json(&serde_json::json!({
                 "username": username.trim(),
                 "password": password,
@@ -560,6 +610,9 @@ impl EnterpriseClient {
             .port();
         let redirect_uri = format!("http://127.0.0.1:{}/callback", port);
         let (verifier, challenge) = generate_pkce_pair();
+        let mut state_bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut state_bytes);
+        let expected_state = URL_SAFE_NO_PAD.encode(state_bytes);
 
         let mut auth_url = Url::parse(&format!("{}/api/sso/oidc/login", srv))
             .map_err(|e| EnterpriseError::InvalidUrl(e.to_string()))?;
@@ -568,43 +621,100 @@ impl EnterpriseClient {
             .append_pair("client", "desktop")
             .append_pair("redirect_uri", &redirect_uri)
             .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256");
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("state", &expected_state);
 
         let handle = tokio::spawn(async move {
-            let accept_res = tokio::time::timeout(Duration::from_secs(180), listener.accept()).await;
-            let (mut socket, _) = accept_res
-                .map_err(|_| EnterpriseError::Auth(408, "Hết thời gian chờ đăng nhập SSO (180s).".to_string()))?
-                .map_err(|e| EnterpriseError::Network(e.to_string()))?;
-            let mut buf = [0u8; 4096];
-            let n = socket
-                .read(&mut buf)
-                .await
-                .map_err(|e| EnterpriseError::Network(e.to_string()))?;
-            let req_str = String::from_utf8_lossy(&buf[..n]);
-            let req_path = req_str
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .unwrap_or("/");
-            let dummy = Url::parse(&format!("http://127.0.0.1{}", req_path))
-                .map_err(|e| EnterpriseError::Network(e.to_string()))?;
-            let handoff = dummy
-                .query_pairs()
-                .find(|(k, _)| k == "ent_handoff")
-                .map(|(_, v)| v.into_owned());
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+            loop {
+                let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+                    return Err(EnterpriseError::Auth(
+                        408,
+                        "Hết thời gian chờ đăng nhập SSO (180s).".to_string(),
+                    ));
+                };
+                let accept_res = tokio::time::timeout(rem, listener.accept()).await;
+                let (mut socket, _) = accept_res
+                    .map_err(|_| {
+                        EnterpriseError::Auth(
+                            408,
+                            "Hết thời gian chờ đăng nhập SSO (180s).".to_string(),
+                        )
+                    })?
+                    .map_err(|e| EnterpriseError::Network(e.to_string()))?;
 
-            let html = if handoff.is_some() {
-                "<html><head><meta charset='utf-8'></head><body style='font-family:sans-serif;background:#090e1a;color:#f1f5f9;display:flex;align-items:center;justify-content:center;height:100vh'><div><h2>✅ Đăng nhập EvoNet Desktop thành công!</h2><p>Bạn có thể đóng tab này và quay lại ứng dụng EvoNet Desktop.</p></div></body></html>"
-            } else {
-                "<html><head><meta charset='utf-8'></head><body style='font-family:sans-serif;background:#090e1a;color:#ef4444;display:flex;align-items:center;justify-content:center;height:100vh'><div><h2>❌ Đăng nhập SSO thất bại</h2><p>Không nhận được mã handoff hợp lệ.</p></div></body></html>"
-            };
-            let http_resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                html.len(),
-                html
-            );
-            let _ = socket.write_all(http_resp.as_bytes()).await;
-            handoff.ok_or_else(|| EnterpriseError::Auth(401, "Thiếu ent_handoff trong phản hồi OIDC.".to_string()))
+                let mut buf = [0u8; 4096];
+                let n = match tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buf)).await {
+                    Ok(Ok(n)) if n > 0 => n,
+                    _ => continue,
+                };
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let req_path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let Ok(dummy) = Url::parse(&format!("http://127.0.0.1{}", req_path)) else {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    continue;
+                };
+
+                // Ignore stray browser requests (e.g. /favicon.ico) until /callback arrives
+                if dummy.path() != "/callback" {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    continue;
+                }
+
+                let handoff = dummy
+                    .query_pairs()
+                    .find(|(k, _)| k == "ent_handoff")
+                    .map(|(_, v)| v.into_owned())
+                    .filter(|v| !v.trim().is_empty());
+                let returned_state = dummy
+                    .query_pairs()
+                    .find(|(k, _)| k == "state")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+
+                let state_ok = ct_eq_str(&returned_state, &expected_state);
+                let (status_line, html) = if !state_ok {
+                    (
+                        "400 Bad Request",
+                        "<html><head><meta charset='utf-8'></head><body style='font-family:sans-serif;background:#090e1a;color:#ef4444;display:flex;align-items:center;justify-content:center;height:100vh'><div><h2>❌ Từ chối đăng nhập SSO (CSRF state không khớp)</h2><p>Vui lòng thử lại từ ứng dụng EvoNet Desktop.</p></div></body></html>",
+                    )
+                } else if handoff.is_some() {
+                    (
+                        "200 OK",
+                        "<html><head><meta charset='utf-8'></head><body style='font-family:sans-serif;background:#090e1a;color:#f1f5f9;display:flex;align-items:center;justify-content:center;height:100vh'><div><h2>✅ Đăng nhập EvoNet Desktop thành công!</h2><p>Bạn có thể đóng tab này và quay lại ứng dụng EvoNet Desktop.</p></div></body></html>",
+                    )
+                } else {
+                    (
+                        "400 Bad Request",
+                        "<html><head><meta charset='utf-8'></head><body style='font-family:sans-serif;background:#090e1a;color:#ef4444;display:flex;align-items:center;justify-content:center;height:100vh'><div><h2>❌ Đăng nhập SSO thất bại</h2><p>Không nhận được mã handoff hợp lệ.</p></div></body></html>",
+                    )
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
+                    html.len(),
+                    html
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+
+                if !state_ok {
+                    return Err(EnterpriseError::Auth(
+                        401,
+                        "OIDC CSRF state không khớp hoặc bị thiếu trong /callback.".to_string(),
+                    ));
+                }
+                return handoff.ok_or_else(|| {
+                    EnterpriseError::Auth(401, "Thiếu ent_handoff trong phản hồi OIDC.".to_string())
+                });
+            }
         });
 
         Ok((auth_url.to_string(), handle, verifier))
@@ -621,6 +731,7 @@ impl EnterpriseClient {
         let resp = self
             .http
             .post(&url)
+            .timeout(Duration::from_secs(15))
             .json(&serde_json::json!({
                 "code": handoff_code.trim(),
                 "code_verifier": code_verifier
@@ -649,6 +760,7 @@ impl EnterpriseClient {
         let url = format!("{}/api/desktop/bootstrap", srv);
         let resp = self
             .apply_auth_and_device_headers(self.http.get(&url), &tok)
+            .timeout(Duration::from_secs(15))
             .send()
             .await
             .map_err(|e| EnterpriseError::Network(e.to_string()))?;
@@ -665,9 +777,21 @@ impl EnterpriseClient {
 
         // Immediately sync corporate Decree 13 DLP policy into local Rust Edge DLP Engine!
         dlp_engine.update_policy(payload.dlp_policy.clone());
-        if let Some(ref pqc_doc) = payload.pqc {
-            if pqc_doc.enabled {
+        // P0-11: Unconditionally verify PQC metadata and fail closed if a pinned server omits or disables PQC!
+        match payload.pqc {
+            Some(ref pqc_doc) => {
                 self.verify_and_cache_pqc_doc(&srv, pqc_doc.clone())?;
+            }
+            None => {
+                if self.get_pinned_pqc_keys(&srv).is_some() {
+                    return Err(EnterpriseError::Server(
+                        422,
+                        format!(
+                            "PQC Downgrade Attack detected: pinned server '{}' omitted PQC metadata.",
+                            srv
+                        ),
+                    ));
+                }
             }
         }
         if let Ok(mut cache) = self.bootstrap_cache.write() {
@@ -682,6 +806,7 @@ impl EnterpriseClient {
         let url = format!("{}/api/sso/refresh", srv);
         let resp = self
             .apply_auth_and_device_headers(self.http.post(&url), &tok)
+            .timeout(Duration::from_secs(12))
             .send()
             .await
             .map_err(|e| EnterpriseError::Network(e.to_string()))?;
@@ -794,20 +919,43 @@ impl EnterpriseClient {
             return Err(EnterpriseError::Server(code, detail));
         }
 
+        let require_sha = expected_sha256.is_some();
+        let raw_expected = expected_sha256
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !raw_expected.is_empty()
+            && (raw_expected.len() != 64 || !raw_expected.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(EnterpriseError::Server(
+                422,
+                format!("Mã SHA-256 dự kiến không hợp lệ cho artifact '{}'.", artifact_id),
+            ));
+        }
         let header_sha = resp
             .headers()
             .get("X-EvoNet-Sha256")
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_ascii_lowercase());
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
         let header_pqc_sig_b64 = resp
             .headers()
             .get("X-EvoNet-Pqc-Signature")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim().to_string());
-        let check_sha = expected_sha256
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .or(header_sha);
+        let check_sha = if !raw_expected.is_empty() {
+            Some(raw_expected)
+        } else {
+            header_sha
+        };
+        if require_sha && check_sha.is_none() {
+            return Err(EnterpriseError::Server(
+                422,
+                format!(
+                    "Thiếu mã toàn vẹn SHA-256 cho artifact '{}' (cả catalog item.sha256 lẫn header X-EvoNet-Sha256 đều rỗng — fail-closed).",
+                    artifact_id
+                ),
+            ));
+        }
 
         if let Some(parent) = dest_path.parent() {
             std::fs::create_dir_all(parent)
@@ -915,6 +1063,46 @@ impl EnterpriseClient {
         dlp_engine: &EdgeDlpEngine,
         tx: mpsc::Sender<ChatStreamEvent>,
     ) -> Result<String, EnterpriseError> {
+        self.stream_enterprise_chat_with_options(
+            message,
+            history,
+            EnterpriseChatOptions {
+                tenant_id,
+                system_prompt,
+                model: None,
+                enable_rag,
+                cancel: None,
+            },
+            dlp_engine,
+            tx,
+        )
+        .await
+    }
+
+    /// Stream Enterprise Chat with explicit model selection and cooperative cancellation support.
+    pub async fn stream_enterprise_chat_with_options(
+        &self,
+        message: &str,
+        history: &[serde_json::Value],
+        opts: EnterpriseChatOptions<'_>,
+        dlp_engine: &EdgeDlpEngine,
+        tx: mpsc::Sender<ChatStreamEvent>,
+    ) -> Result<String, EnterpriseError> {
+        if opts
+            .cancel
+            .as_deref()
+            .map(|f| f.load(Ordering::SeqCst))
+            .unwrap_or(false)
+        {
+            let _ = tx
+                .send(ChatStreamEvent::Done {
+                    full_text: String::new(),
+                    model: opts.model.unwrap_or("evonet-enterprise").to_string(),
+                    trace_id: None,
+                })
+                .await;
+            return Ok(String::new());
+        }
         let (srv, tok) = self.require_connection()?;
 
         // Layer 1: Client-side Rust Edge DLP before anything leaves the laptop
@@ -941,15 +1129,20 @@ impl EnterpriseClient {
         }
 
         let url = format!("{}/api/chat/stream", srv);
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "message": dlp_res.sanitized_text,
             "history": history,
-            "tenant_id": tenant_id,
-            "system_prompt": system_prompt.unwrap_or(""),
-            "enable_rag": enable_rag,
+            "tenant_id": opts.tenant_id,
+            "system_prompt": opts.system_prompt.unwrap_or(""),
+            "enable_rag": opts.enable_rag,
             "temperature": 0.6,
             "max_tokens": 1024
         });
+        if let Some(m) = opts.model.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("model".to_string(), serde_json::Value::String(m.to_string()));
+            }
+        }
 
         let resp = self
             .apply_auth_and_device_headers(self.http.post(&url), &tok)
@@ -966,7 +1159,7 @@ impl EnterpriseClient {
             return Err(EnterpriseError::Server(code, detail));
         }
 
-        parse_studio_sse_stream(resp, tx).await
+        parse_studio_sse_stream(resp, tx, opts.cancel).await
     }
 
     /// Stream Enterprise ReAct Agent + MCP Tools + HITL Approval frames via `POST /api/enterprise/agents/tool-chat/stream`.
@@ -977,6 +1170,33 @@ impl EnterpriseClient {
         dlp_engine: &EdgeDlpEngine,
         tx: mpsc::Sender<ChatStreamEvent>,
     ) -> Result<String, EnterpriseError> {
+        self.stream_mcp_tool_chat_with_cancel(message, tenant_id, dlp_engine, tx, None)
+            .await
+    }
+
+    /// Stream Enterprise MCP tool chat with cooperative cancellation support.
+    pub async fn stream_mcp_tool_chat_with_cancel(
+        &self,
+        message: &str,
+        tenant_id: Option<&str>,
+        dlp_engine: &EdgeDlpEngine,
+        tx: mpsc::Sender<ChatStreamEvent>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<String, EnterpriseError> {
+        if cancel
+            .as_deref()
+            .map(|f| f.load(Ordering::SeqCst))
+            .unwrap_or(false)
+        {
+            let _ = tx
+                .send(ChatStreamEvent::Done {
+                    full_text: String::new(),
+                    model: "evonet-enterprise".to_string(),
+                    trace_id: None,
+                })
+                .await;
+            return Ok(String::new());
+        }
         let (srv, tok) = self.require_connection()?;
         let dlp_res = dlp_engine.scan_and_mask(message, false);
         if dlp_res.has_violations {
@@ -1014,7 +1234,7 @@ impl EnterpriseClient {
             return Err(EnterpriseError::Server(code, detail));
         }
 
-        parse_studio_sse_stream(resp, tx).await
+        parse_studio_sse_stream(resp, tx, cancel).await
     }
 
     /// Approve or reject an Enterprise MCP HITL tool action.
@@ -1043,6 +1263,7 @@ impl EnterpriseClient {
         );
         let resp = self
             .apply_auth_and_device_headers(self.http.post(&url), &tok)
+            .timeout(Duration::from_secs(15))
             .json(&serde_json::json!({ "reason": reason }))
             .send()
             .await
@@ -1085,17 +1306,36 @@ impl EnterpriseClient {
             "source": payload.source
         });
 
-        let request_body = if let Some(kem) = self.cached_pqc_doc().and_then(|d| d.kem) {
-            match pqc_seal_json(
+        // P0-11: Fail closed when PQC is pinned or active on the server — NEVER silently downgrade DPO to plaintext!
+        let pqc_pinned = self.get_pinned_pqc_keys(&srv).is_some();
+        let cached_doc = self.cached_pqc_doc();
+        let pqc_active = cached_doc.as_ref().map(|d| d.enabled).unwrap_or(false);
+        let pqc_required = pqc_pinned || pqc_active;
+
+        let request_body = if pqc_required {
+            let kem = cached_doc.and_then(|d| d.kem).ok_or_else(|| {
+                EnterpriseError::Server(
+                    422,
+                    "PQC Fail-Closed: không thể gửi DPO Feedback dạng plaintext vì máy chủ đã ghim/bật PQC nhưng thiếu khóa KEM trong cache.".to_string(),
+                )
+            })?;
+            let sealed = pqc_seal_json(
                 &plain_body,
                 &kem.x25519_pub_b64,
                 &kem.mlkem768_pub_b64,
                 &kem.key_id,
                 &format!("device:{}|/api/enterprise/feedback", self.device.device_id),
-            ) {
-                Ok(sealed) => serde_json::json!({ "pqc_envelope": sealed }),
-                Err(_) => plain_body,
-            }
+            )
+            .map_err(|e| {
+                EnterpriseError::Server(
+                    422,
+                    format!(
+                        "PQC Fail-Closed: mã hóa hậu lượng tử DPO Feedback thất bại ({}) — từ chối hạ cấp về plaintext.",
+                        e
+                    ),
+                )
+            })?;
+            serde_json::json!({ "pqc_envelope": sealed })
         } else {
             plain_body
         };
@@ -1275,8 +1515,7 @@ impl EnterpriseClient {
         mask_pii: bool,
     ) -> Result<crate::types::OcrResult, EnterpriseError> {
         let (srv, tok) = self.require_connection()?;
-        let raw = std::fs::read(file_path)
-            .map_err(|e| EnterpriseError::Network(format!("Không đọc được tệp OCR: {}", e)))?;
+        let raw = read_bounded_upload_file(file_path, "tệp OCR")?;
         let fname = file_path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -1344,8 +1583,7 @@ impl EnterpriseClient {
         mask_visual_pii: bool,
     ) -> Result<serde_json::Value, EnterpriseError> {
         let (srv, tok) = self.require_connection()?;
-        let raw = std::fs::read(file_path)
-            .map_err(|e| EnterpriseError::Network(format!("Không đọc được tệp ảnh Vision: {}", e)))?;
+        let raw = read_bounded_upload_file(file_path, "tệp ảnh Vision")?;
         let fname = file_path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -1386,8 +1624,7 @@ impl EnterpriseClient {
         method: &str,
     ) -> Result<serde_json::Value, EnterpriseError> {
         let (srv, tok) = self.require_connection()?;
-        let raw = std::fs::read(file_path)
-            .map_err(|e| EnterpriseError::Network(format!("Không đọc được tệp ảnh PII: {}", e)))?;
+        let raw = read_bounded_upload_file(file_path, "tệp ảnh PII")?;
         let fname = file_path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -1452,9 +1689,47 @@ impl EnterpriseClient {
     }
 }
 
+pub struct EnterpriseChatOptions<'a> {
+    pub tenant_id: Option<&'a str>,
+    pub system_prompt: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub enable_rag: bool,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+async fn next_sse_chunk_or_cancel<S, T>(
+    stream: &mut S,
+    cancel: Option<&AtomicBool>,
+) -> Option<T>
+where
+    S: futures_util::Stream<Item = T> + Unpin,
+{
+    if cancel.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+        return None;
+    }
+    let Some(flag) = cancel else {
+        return stream.next().await;
+    };
+    loop {
+        if flag.load(Ordering::SeqCst) {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            item = stream.next() => return item,
+            _ = tokio::time::sleep(Duration::from_millis(40)) => {
+                if flag.load(Ordering::SeqCst) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 async fn parse_studio_sse_stream(
     resp: reqwest::Response,
     tx: mpsc::Sender<ChatStreamEvent>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<String, EnterpriseError> {
     let mut stream = resp.bytes_stream();
     let mut buf = String::new();
@@ -1463,10 +1738,17 @@ async fn parse_studio_sse_stream(
     let mut last_model = String::from("evonet-enterprise");
     let mut last_trace: Option<String> = None;
 
-    while let Some(chunk_res) = stream.next().await {
+    while let Some(chunk_res) = next_sse_chunk_or_cancel(&mut stream, cancel.as_deref()).await {
         let bytes = chunk_res.map_err(|e| EnterpriseError::Network(e.to_string()))?;
         buf.push_str(&String::from_utf8_lossy(&bytes));
         while let Some(pos) = buf.find('\n') {
+            if cancel
+                .as_deref()
+                .map(|f| f.load(Ordering::SeqCst))
+                .unwrap_or(false)
+            {
+                break;
+            }
             let line = buf[..pos].trim_end_matches('\r').to_string();
             buf.drain(..=pos);
             if line.is_empty() {
@@ -1571,6 +1853,13 @@ async fn parse_studio_sse_stream(
                 }
             }
         }
+        if cancel
+            .as_deref()
+            .map(|f| f.load(Ordering::SeqCst))
+            .unwrap_or(false)
+        {
+            break;
+        }
     }
 
     let _ = tx
@@ -1656,5 +1945,165 @@ mod tests {
         // 3. MITM attacker substituting a self-signed rogue PQC keypair is BLOCKED!
         let mitm_err = client.verify_and_cache_pqc_doc(srv, mitm_doc).unwrap_err();
         assert!(mitm_err.to_string().contains("PQC Key Pinning"));
+    }
+
+    #[tokio::test]
+    async fn test_p0_11_pqc_downgrade_dpo_fail_closed_and_oidc_csrf() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let feedback_hits = Arc::new(AtomicUsize::new(0));
+        let fb_hits_srv = Arc::clone(&feedback_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_url = format!("http://127.0.0.1:{}", addr.port());
+
+        let bootstrap_mode = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0=pqc None, 1=enabled false
+        let bm_srv = Arc::clone(&bootstrap_mode);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let fb_c = Arc::clone(&fb_hits_srv);
+                let bm_c = Arc::clone(&bm_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/");
+                    let path_only = path.split('?').next().unwrap_or(path);
+                    let body_json = if path_only == "/api/desktop/pqc-kem-key" {
+                        serde_json::json!({ "enabled": false }).to_string()
+                    } else if path_only == "/api/desktop/bootstrap" {
+                        let mode = bm_c.load(Ordering::SeqCst);
+                        let mut v = serde_json::json!({
+                            "edition": "Enterprise",
+                            "organization": "TestCorp",
+                            "vietnamese_ai_version": "31.3.0",
+                            "profile": { "username": "u", "role": "user", "mfa_enabled": false },
+                            "tenants": [],
+                            "dlp_policy": { "enabled": true, "default_action": "mask" },
+                            "prompts": [],
+                            "mcp_tools": [],
+                            "models": []
+                        });
+                        if mode == 1 {
+                            v["pqc"] = serde_json::json!({ "enabled": false });
+                        }
+                        v.to_string()
+                    } else if path_only == "/api/desktop/artifacts/download" {
+                        // Missing X-EvoNet-Sha256 header
+                        "RAW_UNSIGNED_BYTES".to_string()
+                    } else if path_only == "/api/enterprise/feedback" {
+                        fb_c.fetch_add(1, Ordering::SeqCst);
+                        serde_json::json!({"dpo_recorded": true}).to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_json.len(),
+                        body_json
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let vault = Arc::new(TokenVault::default());
+        let client = EnterpriseClient::new(
+            Arc::clone(&vault),
+            DeviceIdentity {
+                device_id: "dev-p0-11".to_string(),
+                hostname: "test".to_string(),
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                desktop_version: "0.1.0".to_string(),
+            },
+        );
+        client.set_server_url(&srv_url).unwrap();
+        vault.set_token(&EnterpriseClient::token_account_key(&srv_url), "tok-test");
+        client.pin_server_pqc_keys(&srv_url, &"ab".repeat(32), &"cd".repeat(8));
+
+        // 1. fetch_pqc_kem_key returning enabled=false on a pinned server MUST fail closed!
+        let kem_err = client.fetch_pqc_kem_key(&srv_url).await.unwrap_err();
+        assert!(kem_err.to_string().contains("Downgrade"));
+
+        // 2. bootstrap returning pqc=None on a pinned server MUST fail closed!
+        let dlp = EdgeDlpEngine::default();
+        bootstrap_mode.store(0, Ordering::SeqCst);
+        let boot_none_err = client.bootstrap(&dlp).await.unwrap_err();
+        assert!(boot_none_err.to_string().contains("Downgrade"));
+
+        // 3. bootstrap returning pqc.enabled=false on a pinned server MUST fail closed!
+        bootstrap_mode.store(1, Ordering::SeqCst);
+        let boot_false_err = client.bootstrap(&dlp).await.unwrap_err();
+        assert!(boot_false_err.to_string().contains("Downgrade"));
+
+        // 4. DPO feedback on pinned server without cached KEM MUST fail closed (0 HTTP hits, never plaintext)!
+        let fb_payload = DpoFeedbackPayload {
+            prompt: "p".to_string(),
+            response: "r".to_string(),
+            rating: "down".to_string(),
+            corrected_answer: Some("c".to_string()),
+            model: "m".to_string(),
+            tenant_id: None,
+            source: "desktop_chat".to_string(),
+        };
+        let dpo_err = client.submit_dpo_feedback(&fb_payload, &dlp).await.unwrap_err();
+        assert!(dpo_err.to_string().contains("Fail-Closed") || dpo_err.to_string().contains("plaintext"));
+        assert_eq!(feedback_hits.load(Ordering::SeqCst), 0, "DPO must NEVER downgrade to plaintext");
+
+        // 5. download_studio_artifact_verified MUST fail closed when require_sha (Some("")) and header X-EvoNet-Sha256 missing
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dl_err = client
+            .download_studio_artifact_verified("gguf", "m1", None, &tmp.path().join("m1.gguf"), Some(""))
+            .await
+            .unwrap_err();
+        assert!(dl_err.to_string().contains("SHA-256"));
+
+        // 6. OIDC loopback skips /favicon.ico, rejects wrong state, and accepts valid state!
+        let (auth_url_str, handle_bad, _v1) = client.start_oidc_loopback_flow(&srv_url).await.unwrap();
+        let auth_url = Url::parse(&auth_url_str).unwrap();
+        let redirect = auth_url
+            .query_pairs()
+            .find(|(k, _)| k == "redirect_uri")
+            .unwrap()
+            .1
+            .into_owned();
+        let redir_url = Url::parse(&redirect).unwrap();
+        let base_cb = format!("http://127.0.0.1:{}", redir_url.port().unwrap());
+        let http = reqwest::Client::new();
+        // Stray /favicon.ico must be ignored (returns 404, keeps listening!)
+        let fav = http.get(format!("{}/favicon.ico", base_cb)).send().await.unwrap();
+        assert_eq!(fav.status().as_u16(), 404);
+        // Wrong state on /callback must fail CSRF verification
+        let bad_cb = http
+            .get(format!("{}/callback?ent_handoff=abc&state=WRONG_STATE", base_cb))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_cb.status().as_u16(), 400);
+        assert!(handle_bad.await.unwrap().is_err());
+
+        // Valid state on /callback succeeds even after /favicon.ico!
+        let (auth_url_str2, handle_ok, _v2) = client.start_oidc_loopback_flow(&srv_url).await.unwrap();
+        let auth_url2 = Url::parse(&auth_url_str2).unwrap();
+        let redirect2 = auth_url2.query_pairs().find(|(k, _)| k == "redirect_uri").unwrap().1.into_owned();
+        let state2 = auth_url2.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+        let port2 = Url::parse(&redirect2).unwrap().port().unwrap();
+        let _ = http.get(format!("http://127.0.0.1:{}/favicon.ico", port2)).send().await.unwrap();
+        let ok_cb = http
+            .get(format!("http://127.0.0.1:{}/callback?ent_handoff=GOOD_CODE&state={}", port2, state2))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_cb.status().as_u16(), 200);
+        assert_eq!(handle_ok.await.unwrap().unwrap(), "GOOD_CODE");
     }
 }

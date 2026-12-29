@@ -347,6 +347,20 @@ async fn test_enterprise_1click_connect_dlp_dpo_and_remote_wipe() {
     }
     assert!(saw_dlp_event);
     assert!(saw_citation);
+    // Verify Enterprise RAG citations are persisted on the assistant message in SQLite!
+    assert_eq!(reply_msg.citations.len(), 1);
+    assert_eq!(reply_msg.citations[0].doc_id, "QuyTrinhPhapChe.pdf");
+    let persisted = core.get_messages(&ent_sess.id).unwrap();
+    let persisted_assistant = persisted.iter().find(|m| m.role == "assistant").unwrap();
+    assert_eq!(persisted_assistant.citations.len(), 1);
+    assert_eq!(persisted_assistant.citations[0].doc_id, "QuyTrinhPhapChe.pdf");
+
+    // 4B. Dual-Profile RAG Isolation: ingesting a corporate file in Enterprise mode goes to Enterprise DB, NOT Personal DB!
+    let corp_doc_path = tmp.path().join("HopDongNoiBo.txt");
+    std::fs::write(&corp_doc_path, "Điều 1. Nội quy mật nội bộ phòng Pháp chế EvoNet.").unwrap();
+    let corp_doc = core.ingest_local_file(&corp_doc_path).await.unwrap();
+    assert_eq!(corp_doc.name, "HopDongNoiBo.txt");
+    assert_eq!(core.list_local_documents().unwrap().len(), 1);
 
     // 5. Submit Employee DPO Correction containing Phone + Email -> masked before hitting Studio!
     let fb_res = core
@@ -378,9 +392,11 @@ async fn test_enterprise_1click_connect_dlp_dpo_and_remote_wipe() {
         .await;
     assert!(wipe_err.is_err());
 
-    // Verify Enterprise profile was wiped and app reverted cleanly to Personal mode with Personal session intact!
+    // Verify Enterprise profile was wiped and app reverted cleanly to Personal mode with Personal session intact
+    // and ZERO corporate RAG documents leaked into Personal storage!
     assert_eq!(core.current_mode(), AppMode::Personal);
     assert!(!core.enterprise.has_active_session());
+    assert!(core.list_local_documents().unwrap().is_empty());
     let personal_sessions = core.list_sessions().unwrap();
     assert_eq!(personal_sessions.len(), 1);
     assert_eq!(personal_sessions[0].id, personal_sess.id);

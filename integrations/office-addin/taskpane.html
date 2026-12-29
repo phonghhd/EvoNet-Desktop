@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>EvoNet Copilot — Word &amp; Outlook</title>
-  <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js" async></script>
+  <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
   <style>
     :root { --bg:#0b1220; --card:#111c32; --border:#24324d; --text:#e2e8f0; --muted:#94a3b8; --accent:#7c3aed; --ok:#10b981; --warn:#f59e0b; --danger:#ef4444; }
     * { box-sizing:border-box; }
@@ -23,12 +23,16 @@
     .chip.warn { border-color:var(--warn); color:#fcd34d; }
     .out { white-space:pre-wrap; background:#070d18; border:1px solid var(--border); border-radius:8px; padding:9px; margin-top:8px; max-height:240px; overflow:auto; font-size:12.5px; }
     .alert { border-left:3px solid var(--warn); padding:6px 8px; margin-top:6px; background:rgba(245,158,11,0.08); border-radius:6px; font-size:12px; }
+    .status-banner { display:none; padding:7px 9px; margin-top:8px; border-radius:7px; font-size:12px; border:1px solid var(--border); background:#070d18; }
+    .status-banner.err { display:block; border-color:var(--danger); color:#fca5a5; background:rgba(239,68,68,0.12); }
+    .status-banner.ok { display:block; border-color:var(--ok); color:#6ee7b7; background:rgba(16,185,129,0.12); }
   </style>
 </head>
 <body>
   <div class="card">
     <h2><span>🛡️ EvoNet Copilot</span><span id="host-badge" class="chip">Office Bridge</span></h2>
     <div id="health-line" class="muted">Đang kết nối EvoNet Desktop (127.0.0.1:17425)...</div>
+    <div id="status-banner" class="status-banner" role="alert"></div>
     <div class="row" style="margin-top:8px;">
       <input id="bridge-token" type="password" placeholder="Dán X-EvoNet-Office-Token (từ EvoNet Desktop → Cài đặt)" />
       <button id="btn-save-tok" class="sec">Lưu Token</button>

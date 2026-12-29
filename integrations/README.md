@@ -1,6 +1,6 @@
 # EvoNet Desktop — Tích hợp trực tiếp MS Word, Outlook & Zalo Work
 
-EvoNet Desktop tự động khởi chạy cầu nối cục bộ an toàn (**Office Bridge**) tại `http://127.0.0.1:17425` (chỉ lắng nghe loopback, khóa chặt `Origin` và yêu cầu mã bí mật `X-EvoNet-Office-Token`).
+EvoNet Desktop tự động khởi chạy cầu nối cục bộ an toàn (**Office Bridge**) tại `http://127.0.0.1:17425` và hỗ trợ **Local HTTPS TLS (`https://127.0.0.1:17425` qua `rustls`)** khi nạp chứng chỉ nội bộ (chỉ lắng nghe loopback, khóa chặt `Origin` và yêu cầu mã bí mật `X-EvoNet-Office-Token` so sánh thời gian hằng số).
 
 ## 1. Cài đặt Add-in cho MS Word & Outlook (`office-addin/`)
 - **Lấy Token**: Mở **EvoNet Desktop → Cài đặt → Tích hợp MS Word / Outlook / Zalo Work** → bấm **📋 Sao chép Token**.

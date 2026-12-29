@@ -23,9 +23,40 @@ export interface AppStateSummary {
   dlp_default_action: string;
   allow_personal_mode: boolean;
   allow_local_fallback: boolean;
+  mdm_enforced?: boolean;
   pending_dpo_outbox: number;
   shortcut: string;
   pqc?: PqcSecurityStatus;
+}
+
+export interface PqcPinStatus {
+  server_url: string | null;
+  pinned: boolean;
+  source: "mdm" | "tofu" | "none" | string;
+  mdm_locked: boolean;
+  ed25519_fingerprint: string | null;
+  mldsa65_fingerprint: string | null;
+  can_reset: boolean;
+}
+
+export interface DpoOutboxItemSummary {
+  id: number;
+  created_at: string;
+  rating: string;
+  model: string;
+  attempts: number;
+  last_error: string | null;
+}
+
+export interface DpoOutboxStatus {
+  pending_count: number;
+  items: DpoOutboxItemSummary[];
+}
+
+export interface DpoFlushResult {
+  flushed: number;
+  remaining: number;
+  error: string | null;
 }
 
 export interface Citation {
@@ -238,6 +269,8 @@ export interface OfficeBridgeStatus {
   token: string;
   taskpane_url: string;
   manifest_url: string;
+  tls_enabled?: boolean;
+  tls_cert_path?: string | null;
   supported_apps: string[];
 }
 
@@ -253,6 +286,8 @@ export interface HardwareBundleResponse {
     bundle_dir: string;
     onnx_present: boolean;
     tokenizer_present: boolean;
+    onnx_dylib_found?: boolean;
+    onnx_dylib_path?: string | null;
     dim: number;
   };
   engines: EngineStatus;
@@ -358,7 +393,7 @@ export interface BootstrapPayload {
   };
   prompts: Array<Record<string, unknown>>;
   mcp_tools: Array<Record<string, unknown>>;
-  models: Array<{ id: string; provider: string; default: boolean }>;
+  models: Array<{ id: string; name?: string | null; provider: string; default: boolean }>;
   desktop_policy: {
     enforce_client_dlp: boolean;
     allow_local_fallback: boolean;
@@ -398,6 +433,7 @@ export interface ArtifactDownloadResult {
   local_path: string;
   bytes_written: number;
   sha256_verified: boolean;
+  pqc_signature_verified?: boolean;
 }
 
 export interface DpoFeedbackPayload {
@@ -415,6 +451,7 @@ export interface DpoFeedbackResult {
   queued_offline: boolean;
   dpo_recorded: boolean;
   dlp_sanitized: boolean;
+  pqc_e2ee_decrypted?: boolean;
   message: string;
 }
 

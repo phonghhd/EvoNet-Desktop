@@ -7,6 +7,8 @@
   --bg-0: #090e1a;
   --bg-1: #0f172a;
   --bg-2: #162038;
+  --surface: rgba(9, 14, 26, 0.55);
+  --panel: rgba(15, 23, 42, 0.72);
   --glass: rgba(22, 32, 56, 0.76);
   --glass-strong: rgba(15, 23, 42, 0.92);
   --border: rgba(148, 163, 184, 0.16);
@@ -28,6 +30,8 @@
   --bg-0: #f1f5f9;
   --bg-1: #ffffff;
   --bg-2: #e2e8f0;
+  --surface: rgba(241, 245, 249, 0.9);
+  --panel: rgba(255, 255, 255, 0.92);
   --glass: rgba(255, 255, 255, 0.88);
   --glass-strong: rgba(248, 250, 252, 0.95);
   --border: rgba(15, 23, 42, 0.14);
@@ -63,6 +67,19 @@
 :root[data-theme="light"] .btn-primary,
 :root[data-theme="light"] .btn-ok {
   color: #ffffff;
+}
+
+:root[data-theme="light"] .topbar,
+:root[data-theme="light"] .composer-area,
+:root[data-theme="light"] .qb-card,
+:root[data-theme="light"] .qb-footer {
+  background: var(--panel);
+  color: var(--text);
+}
+
+:root[data-theme="light"] .chip {
+  background: var(--surface);
+  color: var(--text);
 }
 
 :root[data-theme="light"] .chip-ok { color: #065f46; background: rgba(16, 185, 129, 0.14); }

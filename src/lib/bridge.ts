@@ -18,6 +18,8 @@ import type {
   DownloadProgressEvent,
   DpoFeedbackPayload,
   DpoFeedbackResult,
+  DpoFlushResult,
+  DpoOutboxStatus,
   EnterpriseConnectInfo,
   ExtractResponse,
   HardwareBundleResponse,
@@ -26,6 +28,7 @@ import type {
   OcrCapabilities,
   OcrResult,
   OfficeBridgeStatus,
+  PqcPinStatus,
   PromptItem,
   QuickActionPreset,
   RagSearchHit,
@@ -36,9 +39,43 @@ import type {
 } from "./types";
 
 const DEV_BRIDGE = "http://127.0.0.1:17420";
+const DEV_TOKEN_SESSION_KEY = "evonet_dev_token";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function getDevBridgeToken(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    const hash = window.location.hash || "";
+    const m = hash.match(/(?:^#|&)dev_token=([^&]+)/);
+    if (m && m[1]) {
+      const parsed = decodeURIComponent(m[1]).trim();
+      if (parsed) {
+        sessionStorage.setItem(DEV_TOKEN_SESSION_KEY, parsed);
+        const cleaned = hash.replace(/(?:^#|&)dev_token=[^&]+/, "").replace(/^&/, "#");
+        window.history.replaceState(null, "", window.location.pathname + window.location.search + (cleaned === "#" ? "" : cleaned));
+        return parsed;
+      }
+    }
+  } catch {
+    // ignore storage/history errors
+  }
+  const winTok = (window as unknown as { __EVONET_DEV_TOKEN__?: string }).__EVONET_DEV_TOKEN__;
+  if (typeof winTok === "string" && winTok.trim()) {
+    return winTok.trim();
+  }
+  try {
+    return (sessionStorage.getItem(DEV_TOKEN_SESSION_KEY) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function devAuthHeaders(): Record<string, string> {
+  const tok = getDevBridgeToken();
+  return tok ? { "X-EvoNet-Dev-Token": tok } : {};
 }
 
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -51,6 +88,7 @@ async function httpJson<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: {
       "Content-Type": "application/json",
+      ...devAuthHeaders(),
       ...(init?.headers || {}),
     },
   });
@@ -106,18 +144,20 @@ export const bridge = {
 
   async streamChat(
     params: {
+      streamId?: string;
       sessionId: string;
       message: string;
       runtime: string;
       model: string;
       enableRag: boolean;
       useMcpTools: boolean;
+      signal?: AbortSignal;
     },
     onEvent: (ev: ChatStreamEvent) => void
   ): Promise<void> {
+    const streamId = params.streamId || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     if (isTauriRuntime()) {
       const { listen } = await import("@tauri-apps/api/event");
-      const streamId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const unlisten = await listen<{ stream_id: string; event: ChatStreamEvent }>("chat:stream", (e) => {
         if (e.payload?.stream_id === streamId) {
           onEvent(e.payload.event);
@@ -139,42 +179,67 @@ export const bridge = {
       return;
     }
 
-    const resp = await fetch(`${DEV_BRIDGE}/api/chat/stream`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        session_id: params.sessionId,
-        message: params.message,
-        runtime: params.runtime,
-        model: params.model,
-        enable_rag: params.enableRag,
-        use_mcp_tools: params.useMcpTools,
-      }),
-    });
+    let resp: Response;
+    try {
+      resp = await fetch(`${DEV_BRIDGE}/api/chat/stream`, {
+        method: "POST",
+        signal: params.signal,
+        headers: {
+          "Content-Type": "application/json",
+          ...devAuthHeaders(),
+        },
+        body: JSON.stringify({
+          stream_id: streamId,
+          session_id: params.sessionId,
+          message: params.message,
+          runtime: params.runtime,
+          model: params.model,
+          enable_rag: params.enableRag,
+          use_mcp_tools: params.useMcpTools,
+        }),
+      });
+    } catch (e) {
+      if (params.signal?.aborted) return;
+      throw e;
+    }
     if (!resp.ok || !resp.body) {
       throw new Error(`Stream error HTTP ${resp.status}`);
     }
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split("\n");
-      buf = lines.pop() ?? "";
-      for (const raw of lines) {
-        const line = raw.trim();
-        if (!line.startsWith("data:")) continue;
-        const json = line.slice(5).trim();
-        if (!json) continue;
-        try {
-          onEvent(JSON.parse(json) as ChatStreamEvent);
-        } catch {
-          // ignore keepalive frames
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() ?? "";
+        for (const raw of lines) {
+          const line = raw.trim();
+          if (!line.startsWith("data:")) continue;
+          const json = line.slice(5).trim();
+          if (!json) continue;
+          try {
+            onEvent(JSON.parse(json) as ChatStreamEvent);
+          } catch {
+            // ignore keepalive frames
+          }
         }
       }
+    } catch (e) {
+      if (params.signal?.aborted) return;
+      throw e;
     }
+  },
+
+  cancelChatStream(streamId: string): Promise<boolean> {
+    return isTauriRuntime()
+      ? tauriInvoke("cancel_chat_stream", { streamId })
+      : httpJson<{ cancelled: boolean }>("/api/chat/cancel", {
+          method: "POST",
+          body: JSON.stringify({ stream_id: streamId }),
+        }).then((r) => r.cancelled);
   },
 
   async pickAndIngestLocalFiles(): Promise<LocalDocument[]> {
@@ -301,6 +366,13 @@ export const bridge = {
       return Promise.reject(new Error("1-Click OIDC Loopback SSO yêu cầu chạy trong ứng dụng EvoNet Desktop (Tauri)."));
     }
     return tauriInvoke("enterprise_login_oidc", { serverUrl });
+  },
+
+  enterpriseCompleteOidcHandoff(handoffCode: string): Promise<BootstrapPayload> {
+    if (!isTauriRuntime()) {
+      return Promise.reject(new Error("OIDC Deep-Link Callback yêu cầu chạy trong ứng dụng EvoNet Desktop (Tauri)."));
+    }
+    return tauriInvoke("enterprise_complete_oidc_handoff", { handoffCode });
   },
 
   enterpriseBootstrap(): Promise<BootstrapPayload> {
@@ -635,5 +707,29 @@ export const bridge = {
     return isTauriRuntime()
       ? tauriInvoke("rotate_office_bridge_token")
       : httpJson("/api/office-bridge/rotate-token", { method: "POST" });
+  },
+
+  getPqcPinStatus(): Promise<PqcPinStatus> {
+    return isTauriRuntime()
+      ? tauriInvoke("get_pqc_pin_status")
+      : httpJson("/api/security/pqc-pin");
+  },
+
+  resetPqcPin(): Promise<PqcPinStatus> {
+    return isTauriRuntime()
+      ? tauriInvoke("reset_pqc_pin")
+      : httpJson("/api/security/pqc-pin/reset", { method: "POST" });
+  },
+
+  getDpoOutboxStatus(): Promise<DpoOutboxStatus> {
+    return isTauriRuntime()
+      ? tauriInvoke("get_dpo_outbox_status")
+      : httpJson("/api/dpo/outbox");
+  },
+
+  retryDpoOutbox(): Promise<DpoFlushResult> {
+    return isTauriRuntime()
+      ? tauriInvoke("retry_dpo_outbox")
+      : httpJson("/api/dpo/outbox/retry", { method: "POST" });
   },
 };

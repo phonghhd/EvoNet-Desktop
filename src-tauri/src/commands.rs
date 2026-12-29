@@ -14,6 +14,101 @@ use tokio::sync::mpsc;
 
 pub type SharedCore = Arc<EvoNetCore>;
 
+const MAX_IPC_READ_BYTES: u64 = 50 * 1024 * 1024;
+
+fn is_forbidden_path(path: &std::path::Path) -> bool {
+    for comp in path.components() {
+        if let std::path::Component::Normal(os_seg) = comp {
+            let seg = os_seg.to_string_lossy();
+            let low = seg.to_ascii_lowercase();
+            // Block hidden dotfiles/dotdirs (.ssh, .aws, .docker, .env, .vault.dek, etc.) and local SQLite vault DBs
+            if seg.starts_with('.')
+                || matches!(
+                    low.as_str(),
+                    ".ssh" | ".aws" | ".docker" | ".gnupg" | ".kube" | ".vault.dek" | "evonet.db" | "evonet.db-wal" | "evonet.db-shm"
+                )
+            {
+                return true;
+            }
+        }
+    }
+    let full_low = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let blocked_prefixes = [
+        "/etc/",
+        "/proc/",
+        "/sys/",
+        "/dev/",
+        "/boot/",
+        "/root/",
+        "/private/etc/",
+        "/private/var/db/",
+        "c:/windows/",
+        "c:/programdata/evonet/",
+    ];
+    if blocked_prefixes.iter().any(|p| full_low.starts_with(p))
+        || matches!(full_low.as_str(), "/etc" | "/proc" | "/sys" | "/dev" | "/root")
+    {
+        return true;
+    }
+    false
+}
+
+/// Strict IPC file confinement: blocks hidden dotfiles/system dirs (including via symlink targets),
+/// enforces optional 50 MB cap, and optional required extension (e.g. `"gguf"`).
+fn validate_ipc_file_path(
+    raw: &str,
+    max_bytes: Option<u64>,
+    required_ext: Option<&str>,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Đường dẫn tệp không hợp lệ.".to_string());
+    }
+    let raw_path = PathBuf::from(trimmed);
+    if is_forbidden_path(&raw_path) {
+        return Err(
+            "Từ chối truy cập tệp ẩn hoặc thư mục hệ thống nhạy cảm (.ssh, .aws, .docker, /etc, .vault.dek)."
+                .to_string(),
+        );
+    }
+    let canon = std::fs::canonicalize(&raw_path)
+        .map_err(|e| format!("Không tìm thấy hoặc không đọc được tệp '{}': {}", trimmed, e))?;
+    if is_forbidden_path(&canon) {
+        return Err(
+            "Từ chối truy cập tệp đích ẩn hoặc thư mục hệ thống nhạy cảm (chặn symlink escape)."
+                .to_string(),
+        );
+    }
+    let meta = std::fs::metadata(&canon)
+        .map_err(|e| format!("Không kiểm tra được thông tin tệp: {}", e))?;
+    if !meta.is_file() {
+        return Err("Đường dẫn phải trỏ tới một tệp hợp lệ.".to_string());
+    }
+    if let Some(limit) = max_bytes {
+        if meta.len() > limit {
+            return Err(format!(
+                "Tệp vượt quá giới hạn tối đa {} MB ({:.1} MB).",
+                limit / (1024 * 1024),
+                (meta.len() as f64) / (1024.0 * 1024.0)
+            ));
+        }
+    }
+    if let Some(req_ext) = required_ext {
+        let got_ext = canon
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if got_ext != req_ext.to_ascii_lowercase() {
+            return Err(format!(
+                "Định dạng tệp không hợp lệ (bắt buộc phần mở rộng .{}).",
+                req_ext
+            ));
+        }
+    }
+    Ok(canon)
+}
+
 #[tauri::command]
 pub fn get_app_state(core: State<'_, SharedCore>) -> AppStateSummary {
     core.state_summary()
@@ -92,6 +187,7 @@ pub async fn send_chat_message(
     use_mcp_tools: bool,
 ) -> Result<ChatMessage, String> {
     let (tx, mut rx) = mpsc::channel::<ChatStreamEvent>(64);
+    let cancel_flag = core.register_stream_cancel(&stream_id);
     let app_emit = app.clone();
     let sid = stream_id.clone();
 
@@ -105,19 +201,28 @@ pub async fn send_chat_message(
     });
 
     let res = core
-        .send_chat_stream(
-            &session_id,
-            &message,
-            &runtime,
-            &model,
-            enable_rag,
-            use_mcp_tools,
+        .send_chat_stream_with_cancel(
+            evonet_core::ChatStreamRequest {
+                session_id: &session_id,
+                user_message: &message,
+                runtime: &runtime,
+                model: &model,
+                enable_rag,
+                use_mcp_tools,
+            },
             tx,
+            Some(cancel_flag),
         )
         .await;
+    core.clear_stream_cancel(&stream_id);
 
     let _ = emitter_task.await;
     res.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn cancel_chat_stream(core: State<'_, SharedCore>, stream_id: String) -> bool {
+    core.cancel_chat_stream(&stream_id)
 }
 
 #[tauri::command]
@@ -125,7 +230,8 @@ pub async fn ingest_local_file(
     core: State<'_, SharedCore>,
     path: String,
 ) -> Result<LocalDocument, String> {
-    core.ingest_local_file(&PathBuf::from(path))
+    let safe_path = validate_ipc_file_path(&path, Some(MAX_IPC_READ_BYTES), None)?;
+    core.ingest_local_file(&safe_path)
         .await
         .map_err(|e| e.to_string())
 }
@@ -238,16 +344,19 @@ pub async fn enterprise_login_password(
         .map_err(|e| e.to_string())
 }
 
-/// 1-Click OIDC SSO (RFC 8252 Loopback + PKCE S256): opens system browser & awaits automatic handoff!
+/// 1-Click OIDC SSO (RFC 8252 Loopback + PKCE S256 + CSRF state): opens system browser & awaits automatic handoff!
 #[tauri::command]
 pub async fn enterprise_login_oidc(
     app: AppHandle,
     core: State<'_, SharedCore>,
     server_url: String,
 ) -> Result<BootstrapPayload, String> {
+    let safe_server = core
+        .enforce_mdm_server_origin(&server_url)
+        .map_err(|e| e.to_string())?;
     let (auth_url, handle, verifier) = core
         .enterprise
-        .start_oidc_loopback_flow(&server_url)
+        .start_oidc_loopback_flow(&safe_server)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -265,7 +374,35 @@ pub async fn enterprise_login_oidc(
         .await
         .map_err(|e| e.to_string())?;
 
-    core.finalize_enterprise_connect(&server_url)
+    core.finalize_enterprise_connect(&safe_server)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Complete `evonet://auth/callback?ent_handoff=...` deep-link SSO handoff.
+#[tauri::command]
+pub async fn enterprise_complete_oidc_handoff(
+    core: State<'_, SharedCore>,
+    handoff_code: String,
+) -> Result<BootstrapPayload, String> {
+    let srv = core
+        .enterprise
+        .server_url()
+        .or_else(|| core.mdm_policy().and_then(|m| m.server_url.clone()))
+        .ok_or_else(|| {
+            "Chưa thiết lập máy chủ EvoNet-Studio trước khi nhận OIDC deep-link callback.".to_string()
+        })?;
+    let safe_server = core
+        .enforce_mdm_server_origin(&srv)
+        .map_err(|e| e.to_string())?;
+    core.enterprise
+        .set_server_url(&safe_server)
+        .map_err(|e| e.to_string())?;
+    core.enterprise
+        .exchange_oidc_handoff(&handoff_code, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    core.finalize_enterprise_connect(&safe_server)
         .await
         .map_err(|e| e.to_string())
 }
@@ -364,8 +501,9 @@ pub fn sidecar_start_llama(
     ctx_size: Option<u32>,
     gpu_layers: Option<i32>,
 ) -> Result<SidecarStatus, String> {
+    let safe_model = validate_ipc_file_path(&model_path, None, Some("gguf"))?;
     core.start_llama_sidecar(
-        &PathBuf::from(model_path),
+        &safe_model,
         ctx_size.unwrap_or(4096),
         gpu_layers.unwrap_or(-1),
     )
@@ -394,7 +532,10 @@ pub async fn solution_review_vn_contract(
     file_path: Option<String>,
     contract_type: Option<String>,
 ) -> Result<LegalReviewResult, String> {
-    let fp = file_path.as_deref().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+    let fp = match file_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => Some(validate_ipc_file_path(p, Some(MAX_IPC_READ_BYTES), None)?),
+        None => None,
+    };
     core.review_vn_contract(
         text.as_deref(),
         fp.as_deref(),
@@ -411,7 +552,10 @@ pub async fn solution_extract_vn_document(
     file_path: Option<String>,
     preset: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let fp = file_path.as_deref().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+    let fp = match file_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => Some(validate_ipc_file_path(p, Some(MAX_IPC_READ_BYTES), None)?),
+        None => None,
+    };
     let rec = core
         .extract_vn_structured(
             text.as_deref(),
@@ -507,7 +651,8 @@ pub async fn ocr_document_file(
     path: String,
     preferred_engine: Option<String>,
 ) -> Result<OcrResult, String> {
-    core.ocr_document_file(&PathBuf::from(path), preferred_engine.as_deref())
+    let safe_path = validate_ipc_file_path(&path, Some(MAX_IPC_READ_BYTES), None)?;
+    core.ocr_document_file(&safe_path, preferred_engine.as_deref())
         .await
         .map_err(|e| e.to_string())
 }
@@ -519,8 +664,9 @@ pub async fn vision_analyze_document(
     auto_deskew: Option<bool>,
     mask_visual_pii: Option<bool>,
 ) -> Result<serde_json::Value, String> {
+    let safe_path = validate_ipc_file_path(&path, Some(MAX_IPC_READ_BYTES), None)?;
     core.vision_analyze_document(
-        &PathBuf::from(path),
+        &safe_path,
         auto_deskew.unwrap_or(true),
         mask_visual_pii.unwrap_or(false),
     )
@@ -538,8 +684,9 @@ pub async fn vision_redact_image_pii(
     mask_qr: Option<bool>,
     method: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    let safe_path = validate_ipc_file_path(&path, Some(MAX_IPC_READ_BYTES), None)?;
     core.vision_redact_image_pii(
-        &PathBuf::from(path),
+        &safe_path,
         mask_faces.unwrap_or(true),
         mask_stamps.unwrap_or(true),
         mask_signatures.unwrap_or(true),
@@ -556,7 +703,14 @@ pub async fn check_desktop_update(
     core: State<'_, SharedCore>,
 ) -> Result<UpdateCheckResult, String> {
     use tauri_plugin_updater::UpdaterExt;
-    let signing_ready = app.updater().is_ok();
+    let updater_configured = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.as_object())
+        .is_some();
+    let signing_ready = updater_configured && app.updater().is_ok();
     Ok(core.check_desktop_update(signing_ready).await)
 }
 
@@ -567,6 +721,19 @@ pub async fn install_signed_update(
     auto_restart: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     use tauri_plugin_updater::UpdaterExt;
+    if app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.as_object())
+        .is_none()
+    {
+        return Err(
+            "Bản build cục bộ này chưa nhúng khóa ký Auto-Updater (dùng bản phát hành ký số chính thức hoặc `npm run tauri:build:signed`)."
+                .to_string(),
+        );
+    }
 
     // Build dynamic updater endpoints: prioritize corporate LAN mirror when connected in Enterprise mode,
     // then fall back to official EvoNet Portal. Both strictly enforce the embedded Minisign verify-only pubkey!
@@ -581,10 +748,21 @@ pub async fn install_signed_update(
             }
         }
     }
-    if let Ok(portal_ep) = tauri::Url::parse(
-        "https://evonet-studio-portal.founder-27e.workers.dev/api/desktop/update/{{target}}/{{current_version}}",
-    ) {
+    let primary_portal_base = evonet_core::updater::resolve_portal_base_url(None);
+    let primary_portal_ep = format!(
+        "{}/api/desktop/update/{{{{target}}}}/{{{{current_version}}}}",
+        primary_portal_base.trim_end_matches('/')
+    );
+    if let Ok(portal_ep) = tauri::Url::parse(&primary_portal_ep) {
         endpoints.push(portal_ep);
+    }
+    if primary_portal_base != evonet_core::updater::DEFAULT_PORTAL_BASE_URL {
+        if let Ok(fallback_ep) = tauri::Url::parse(&format!(
+            "{}/api/desktop/update/{{{{target}}}}/{{{{current_version}}}}",
+            evonet_core::updater::DEFAULT_PORTAL_BASE_URL
+        )) {
+            endpoints.push(fallback_ep);
+        }
     }
 
     let updater = if endpoints.is_empty() {
@@ -612,6 +790,42 @@ pub async fn install_signed_update(
             "message": "EvoNet Desktop đã ở phiên bản mới nhất."
         }));
     };
+
+    // P0-11: Verify PQC hybrid (`Ed25519 + ML-DSA-65`) manifest binding BEFORE downloading/installing
+    // whenever PQC keys are pinned (Enterprise Studio PQC pin OR official EvoNet Portal)!
+    let ent_pqc_pinned = core.current_mode() == AppMode::Enterprise
+        && core
+            .enterprise
+            .server_url()
+            .and_then(|u| core.enterprise.get_pinned_pqc_keys(&u))
+            .is_some();
+    let using_portal_pinned =
+        evonet_core::updater::is_official_portal_origin(update.download_url.as_str());
+    if ent_pqc_pinned || using_portal_pinned {
+        let pqc_check = core.check_desktop_update(true).await;
+        if !pqc_check.pqc_verified {
+            return Err(
+                "Từ chối cài đặt bản cập nhật: xác minh chữ ký hậu lượng tử PQC ML-DSA-65 thất bại hoặc thiếu manifest PQC đã ghim (fail-closed)."
+                    .to_string(),
+            );
+        }
+        if pqc_check.latest_version.trim().trim_start_matches(['v', 'V'])
+            != update.version.trim().trim_start_matches(['v', 'V'])
+        {
+            return Err(format!(
+                "Từ chối cài đặt bản cập nhật: phiên bản PQC đã ký (v{}) không khớp gói cập nhật (v{}).",
+                pqc_check.latest_version, update.version
+            ));
+        }
+        if let Some(ref verified_url) = pqc_check.download_url {
+            if verified_url.trim() != update.download_url.as_str().trim() {
+                return Err(
+                    "Từ chối cài đặt bản cập nhật: URL tải gói cập nhật không khớp với URL đã ký hậu lượng tử PQC."
+                        .to_string(),
+                );
+            }
+        }
+    }
 
     let version = update.version.clone();
     let app_emit = app.clone();
@@ -674,4 +888,24 @@ pub fn get_office_bridge_status(core: State<'_, SharedCore>) -> OfficeBridgeStat
 #[tauri::command]
 pub fn rotate_office_bridge_token(core: State<'_, SharedCore>) -> Result<OfficeBridgeStatus, String> {
     core.rotate_office_bridge_token().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_pqc_pin_status(core: State<'_, SharedCore>) -> PqcPinStatus {
+    core.pqc_pin_status()
+}
+
+#[tauri::command]
+pub fn reset_pqc_pin(core: State<'_, SharedCore>) -> Result<PqcPinStatus, String> {
+    core.reset_pqc_pin().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_dpo_outbox_status(core: State<'_, SharedCore>) -> DpoOutboxStatus {
+    core.dpo_outbox_status()
+}
+
+#[tauri::command]
+pub async fn retry_dpo_outbox(core: State<'_, SharedCore>) -> Result<DpoFlushResult, String> {
+    core.retry_dpo_outbox().await.map_err(|e| e.to_string())
 }

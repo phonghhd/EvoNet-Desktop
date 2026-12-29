@@ -1,4 +1,4 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import { bridge, isTauriRuntime } from "../lib/bridge";
 import type { BootstrapPayload, EnterpriseConnectInfo } from "../lib/types";
 
@@ -17,6 +17,14 @@ export function EnterpriseConnectModal({ initialServerUrl, onClose, onConnected 
   const [needMfa, setNeedMfa] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
 
   async function probeServer() {
     setBusy(true);
@@ -64,10 +72,16 @@ export function EnterpriseConnectModal({ initialServerUrl, onClose, onConnected 
 
   return (
     <div class="modal-backdrop" onClick={onClose}>
-      <div class="modal-card" onClick={(e) => e.stopPropagation()}>
+      <div
+        class="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Nối 1-Click vào EvoNet-Studio Enterprise"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <h3>🏢 Nối 1-Click vào EvoNet-Studio Enterprise</h3>
-          <button class="icon-btn-xs" onClick={onClose}>✕</button>
+          <button class="icon-btn-xs" aria-label="Đóng" onClick={onClose}>✕</button>
         </div>
         <p style="font-size:12.5px;color:var(--text-muted);">
           Đăng nhập SSO công ty để tự động nhận Kho RAG phòng ban, Thư viện Prompt, MCP Tools, chính sách DLP Nghị định 13 và vòng lặp DPO thật.

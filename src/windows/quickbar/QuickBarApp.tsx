@@ -6,6 +6,8 @@ import type { AppStateSummary, DlpScanResult, QuickActionPreset } from "../../li
 
 export function QuickBarApp() {
   const [state, setState] = useState<AppStateSummary | null>(null);
+  const [activeRuntime, setActiveRuntime] = useState<string>("ollama");
+  const [activeModel, setActiveModel] = useState<string>("qwen2.5:3b");
   const [activeApp, setActiveApp] = useState("Word / Email / Zalo");
   const [selectedText, setSelectedText] = useState("");
   const [customInstruction, setCustomInstruction] = useState("");
@@ -15,8 +17,43 @@ export function QuickBarApp() {
   const [lastPrompt, setLastPrompt] = useState("");
   const [busy, setBusy] = useState(false);
 
+  async function syncRuntimeAndState(overrideState?: AppStateSummary) {
+    try {
+      const st = overrideState ?? (await bridge.getAppState());
+      setState(st);
+      if (st.mode === "enterprise") {
+        setActiveRuntime("studio");
+        const boot = await bridge.enterpriseBootstrap().catch(() => null);
+        const entModel =
+          boot?.models?.find((m) => m.default)?.id ||
+          boot?.models?.[0]?.id ||
+          "micro-core-edge";
+        setActiveModel(entModel);
+        return;
+      }
+      const hw = await bridge.getHardwareAndEngines().catch(() => null);
+      if (hw) {
+        if (hw.engines.llama_server_running) {
+          setActiveRuntime("llama_cpp");
+          setActiveModel(hw.sidecar?.active_model_name || "local-gguf");
+        } else if (hw.engines.ollama_running && hw.engines.ollama_models.length > 0) {
+          setActiveRuntime("ollama");
+          setActiveModel(hw.engines.ollama_models[0]);
+        } else if (hw.engines.mlx_server_running) {
+          setActiveRuntime("apple_mlx");
+          setActiveModel("mlx-local");
+        } else {
+          setActiveRuntime(hw.hardware.recommended_runtime || "ollama");
+          setActiveModel(hw.models[0]?.id || "qwen2.5:3b");
+        }
+      }
+    } catch {
+      // ignore offline probe error
+    }
+  }
+
   useEffect(() => {
-    bridge.getAppState().then(setState).catch(() => {});
+    void syncRuntimeAndState();
     bridge.getQuickPresets("").then(setPresets).catch(() => {});
 
     const onKey = (e: KeyboardEvent) => {
@@ -30,27 +67,35 @@ export function QuickBarApp() {
       return () => window.removeEventListener("keydown", onKey);
     }
 
-    let unlistenFn: (() => void) | undefined;
+    const unlisteners: Array<() => void> = [];
     (async () => {
       const { listen } = await import("@tauri-apps/api/event");
-      unlistenFn = await listen<{ selected_text: string; active_app: string }>("quickbar:opened", (ev) => {
-        const txt = ev.payload?.selected_text || "";
-        const appName = ev.payload?.active_app || "Desktop";
-        setSelectedText(txt);
-        setActiveApp(appName);
-        setResult("");
-        bridge.getQuickPresets(appName).then(setPresets).catch(() => {});
-        if (txt) {
-          bridge.scanDlpPreview(txt, false).then(setDlpScan).catch(() => {});
-        } else {
-          setDlpScan(null);
-        }
-      });
+      unlisteners.push(
+        await listen<{ selected_text: string; active_app: string }>("quickbar:opened", (ev) => {
+          const txt = ev.payload?.selected_text || "";
+          const appName = ev.payload?.active_app || "Desktop";
+          setSelectedText(txt);
+          setActiveApp(appName);
+          setResult("");
+          void syncRuntimeAndState();
+          bridge.getQuickPresets(appName).then(setPresets).catch(() => {});
+          if (txt) {
+            bridge.scanDlpPreview(txt, false).then(setDlpScan).catch(() => {});
+          } else {
+            setDlpScan(null);
+          }
+        })
+      );
+      unlisteners.push(
+        await listen<AppStateSummary>("state:changed", (ev) => {
+          void syncRuntimeAndState(ev.payload);
+        })
+      );
     })();
 
     return () => {
       window.removeEventListener("keydown", onKey);
-      unlistenFn?.();
+      unlisteners.forEach((fn) => fn());
     };
   }, []);
 
@@ -63,13 +108,13 @@ export function QuickBarApp() {
     setResult("");
     setLastPrompt(combinedPrompt);
     try {
-      const sess = await bridge.createSession("Quick Copilot", "qwen2.5:3b");
+      const sess = await bridge.createSession("Quick Copilot", activeModel);
       await bridge.streamChat(
         {
           sessionId: sess.id,
           message: combinedPrompt,
-          runtime: "ollama",
-          model: state?.mode === "enterprise" ? "micro-core-edge" : "qwen2.5:3b",
+          runtime: activeRuntime,
+          model: activeModel,
           enableRag: false,
           useMcpTools: false,
         },
@@ -164,7 +209,7 @@ export function QuickBarApp() {
                   messageId={null}
                   prompt={lastPrompt}
                   response={result}
-                  model={state?.mode === "enterprise" ? "micro-core-edge" : "qwen2.5:3b"}
+                  model={activeModel}
                   mode={state?.mode || "personal"}
                   tenantId={state?.active_tenant_id || null}
                   source="desktop_quickbar"

@@ -11,9 +11,22 @@ use std::sync::{OnceLock, RwLock};
 use unicode_normalization::UnicodeNormalization;
 
 fn normalize_for_dlp(raw: &str) -> String {
-    // NFKC collapses fullwidth/homoglyph digits & letters; strip zero-width/invisible evasion chars!
+    // NFKC collapses fullwidth/homoglyph digits & letters;
+    // strip zero-width/invisible AND Unicode bidi control evasion chars!
     raw.nfkc()
-        .filter(|c| !matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00AD}' | '\u{2060}' | '\u{180E}'))
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{00AD}'
+                    | '\u{061C}'
+                    | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        })
         .collect()
 }
 
@@ -33,6 +46,8 @@ struct BuiltinPatterns {
     phone_intl: Regex,
     cccd_12: Regex,
     mst_vn: Regex,
+    pem_private_key: Regex,
+    jwt_token: Regex,
     api_secret: Regex,
     bank_card_or_acct: Regex,
     person_name_vn: Regex,
@@ -61,12 +76,22 @@ fn builtin_patterns() -> &'static BuiltinPatterns {
                 r"\b(?:\+?\d{1,3}[\s.-])?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}\b",
             )
             .unwrap(),
-            // Vietnamese 12-digit CCCD (starts with 001..096)
-            cccd_12: Regex::new(r"\b0[0-9]{2}[0-3][0-9]{8}\b").unwrap(),
+            // Vietnamese 12-digit CCCD (plain or spaced/dashed/dotted, e.g. `079 203 001 234` or `079-203-001-234`)
+            cccd_12: Regex::new(r"\b0(?:[\s.-]?[0-9]){2}[\s.-]?[0-3](?:[\s.-]?[0-9]){8}\b").unwrap(),
             // Vietnamese Tax ID (MST: 10 digits or 10-3 digits preceded by MST/Mã số thuế)
             mst_vn: Regex::new(r"(?i)(?:mst|mã số thuế|ma so thue)[:\s#-]*(\d{10}(?:-\d{3})?)\b")
                 .unwrap(),
-            // Cloud/API/JWT secrets
+            // PEM Private Keys (RSA, EC, Ed25519, PKCS#8, OpenSSH)
+            pem_private_key: Regex::new(
+                r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{16,8192}?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            )
+            .unwrap(),
+            // JSON Web Tokens (JWT: eyJ<header>.eyJ<payload>.<sig>)
+            jwt_token: Regex::new(
+                r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}\b",
+            )
+            .unwrap(),
+            // Cloud/API secrets
             api_secret: Regex::new(
                 r"\b(?:sk-[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9]{30,}|evonet_[a-zA-Z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b",
             )
@@ -240,6 +265,20 @@ impl EdgeDlpEngine {
         // 2. Built-in Decree 13 Vietnamese & International Categories
         let cats = &policy.builtin_categories;
         if cats.cccd_bank_secrets {
+            st.apply_simple(
+                "cccd_bank_secrets",
+                "PEM Private Key",
+                &pats.pem_private_key,
+                "<PRIVATE_KEY>",
+                &default_act,
+            );
+            st.apply_simple(
+                "cccd_bank_secrets",
+                "JWT Access Token",
+                &pats.jwt_token,
+                "<JWT_TOKEN>",
+                &default_act,
+            );
             st.apply_simple(
                 "cccd_bank_secrets",
                 "API Key / Secret Token",
@@ -428,5 +467,30 @@ mod tests {
         let res = dlp.scan_and_mask("Tài liệu mật PROJECT-APOLLO-VN cần kiểm tra", false);
         assert_eq!(res.action, "block");
         assert!(!res.sanitized_text.contains("PROJECT-APOLLO-VN"));
+    }
+
+    #[test]
+    fn test_p1_dlp_spaced_cccd_jwt_pem_and_bidi_evasion() {
+        let dlp = EdgeDlpEngine::default();
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkV2b05ldCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let pem = concat!(
+            "-----BEGIN ",
+            "PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCtestkeydata123456\n-----END ",
+            "PRIVATE KEY-----"
+        );
+        let raw = format!(
+            "CCCD có khoảng trắng: 079 203 001 234 và gạch nối 079-203-001-235 và bidi 001\u{202E}092\u{2066}012345\nToken: {}\nKey:\n{}",
+            jwt, pem
+        );
+        let res = dlp.scan_and_mask(&raw, false);
+        assert!(res.has_violations);
+        assert!(!res.sanitized_text.contains("079 203 001 234"));
+        assert!(!res.sanitized_text.contains("079-203-001-235"));
+        assert!(!res.sanitized_text.contains("001092012345"));
+        assert!(!res.sanitized_text.contains("eyJhbGci"));
+        assert!(!res.sanitized_text.contains("BEGIN PRIVATE KEY"));
+        assert!(res.sanitized_text.contains("<CCCD_VN>"));
+        assert!(res.sanitized_text.contains("<JWT_TOKEN>"));
+        assert!(res.sanitized_text.contains("<PRIVATE_KEY>"));
     }
 }

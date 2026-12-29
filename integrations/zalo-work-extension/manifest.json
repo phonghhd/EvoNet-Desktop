@@ -2,12 +2,14 @@
   "manifest_version": 3,
   "name": "EvoNet Copilot cho Zalo Work",
   "version": "0.1.0",
-  "description": "Soạn thảo nhanh, dịch thuật và chặn lộ CCCD/SĐT/STK (Nghị định 13/2023/NĐ-CP) ngay trong Zalo Work nối qua EvoNet Desktop cục bộ.",
+  "description": "Soạn thảo nhanh, dịch thuật và chặn lộ CCCD/SĐT/STK/JWT (Nghị định 13/2023/NĐ-CP) ngay trong Zalo Work nối qua EvoNet Desktop cục bộ.",
   "permissions": ["storage"],
   "host_permissions": [
-    "https://chat.zalo.me/*",
     "http://127.0.0.1:17425/*"
   ],
+  "background": {
+    "service_worker": "background.js"
+  },
   "action": {
     "default_popup": "popup.html",
     "default_title": "EvoNet Copilot — Zalo Work"

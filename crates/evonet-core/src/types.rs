@@ -4,17 +4,12 @@ use crate::pqc::{PqcHybridEnvelope, PqcHybridPublicKeyBundle, ServerPqcKemDocume
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AppMode {
+    #[default]
     Personal,
     Enterprise,
-}
-
-impl Default for AppMode {
-    fn default() -> Self {
-        Self::Personal
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,9 +37,44 @@ pub struct AppStateSummary {
     pub dlp_default_action: String,
     pub allow_personal_mode: bool,
     pub allow_local_fallback: bool,
+    pub mdm_enforced: bool,
     pub pending_dpo_outbox: usize,
     pub shortcut: String,
     pub pqc: PqcSecurityStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PqcPinStatus {
+    pub server_url: Option<String>,
+    pub pinned: bool,
+    pub source: String, // "mdm" | "tofu" | "none"
+    pub mdm_locked: bool,
+    pub ed25519_fingerprint: Option<String>,
+    pub mldsa65_fingerprint: Option<String>,
+    pub can_reset: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DpoOutboxItemSummary {
+    pub id: i64,
+    pub created_at: String,
+    pub rating: String,
+    pub model: String,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DpoOutboxStatus {
+    pub pending_count: usize,
+    pub items: Vec<DpoOutboxItemSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DpoFlushResult {
+    pub flushed: usize,
+    pub remaining: usize,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -321,6 +351,8 @@ pub struct McpToolInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnterpriseModelInfo {
     pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
     pub provider: String,
     #[serde(default)]
     pub default: bool,
@@ -630,6 +662,21 @@ pub struct LlamaServerBinarySpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OnnxRuntimeBinarySpec {
+    pub id: String,
+    pub platform_label: String,
+    pub os: String,
+    pub arch: String,
+    pub version: String,
+    pub archive_format: String, // "tgz" | "zip"
+    pub download_url: String,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    pub dylib_name: String,
+    pub size_mb_approx: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadProgressEvent {
     pub download_id: String,
     pub item_id: String,
@@ -700,6 +747,8 @@ pub struct OfficeBridgeStatus {
     pub token: String,
     pub taskpane_url: String,
     pub manifest_url: String,
+    pub tls_enabled: bool,
+    pub tls_cert_path: Option<String>,
     pub supported_apps: Vec<String>,
 }
 

@@ -17,24 +17,52 @@ use tauri_plugin_deep_link::DeepLinkExt;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let core: SharedCore = Arc::new(
-        EvoNetCore::new(None).expect("Failed to initialize EvoNetCore local storage & engines"),
-    );
-    let initial_shortcut = core.state_summary().shortcut;
-    let core_reaper = Arc::clone(&core);
-    let core_office = Arc::clone(&core);
-    let core_heartbeat = Arc::clone(&core);
-
-    tauri::Builder::default()
+    let result = tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(core)
         .manage(QuickbarClipboardBackup::default())
         .setup(move |app| {
+            // Register auto-updater plugin only when `plugins.updater` is configured in bundle
+            // (unsigned/dev builds omit `tauri.updater.conf.json` and must boot cleanly without failing).
+            if app
+                .config()
+                .plugins
+                .0
+                .get("updater")
+                .and_then(|v| v.as_object())
+                .is_some()
+            {
+                if let Err(err) = app
+                    .handle()
+                    .plugin(tauri_plugin_updater::Builder::new().build())
+                {
+                    eprintln!(
+                        "[EvoNet Desktop] Cảnh báo khởi tạo updater plugin (bỏ qua): {}",
+                        err
+                    );
+                }
+            }
+
+            // P0-1: Graceful EvoNetCore initialization — log clearly & return Err to Tauri setup instead of blind .expect() panic!
+            let core: SharedCore = match EvoNetCore::new(None) {
+                Ok(c) => Arc::new(c),
+                Err(err) => {
+                    eprintln!(
+                        "[EvoNet Desktop] FATAL: Không khởi tạo được EvoNetCore (lưu trữ cục bộ / Vault DEK): {}",
+                        err
+                    );
+                    return Err(Box::new(err));
+                }
+            };
+            let initial_shortcut = core.state_summary().shortcut;
+            let core_reaper = Arc::clone(&core);
+            let core_office = Arc::clone(&core);
+            let core_heartbeat = Arc::clone(&core);
+            app.manage(core);
+
             // 0. Background idle reaper: auto-unload managed llama-server after 10 min idle to save RAM/battery
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -51,11 +79,10 @@ pub fn run() {
                 )
                 .await;
             });
-            // 0C. P1 Enterprise Heartbeat & Offline TTL Enforcement (checks Remote Wipe every 5 minutes)
+            // 0C. P0-12 Enterprise Heartbeat & Offline TTL Enforcement: run IMMEDIATELY on startup + every 5 minutes!
             let app_hb = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
-                interval.tick().await; // skip immediate tick at boot before UI mounts
                 loop {
                     interval.tick().await;
                     if let Ok(false) = core_heartbeat.enterprise_heartbeat().await {
@@ -68,7 +95,7 @@ pub fn run() {
             let quick_item = MenuItem::with_id(
                 app,
                 "open_quick",
-                &format!("Quick Copilot ({})", initial_shortcut),
+                format!("Quick Copilot ({})", initial_shortcut),
                 true,
                 None::<&str>,
             )?;
@@ -81,7 +108,7 @@ pub fn run() {
                 &[&open_item, &quick_item, &personal_item, &ent_item, &quit_item],
             )?;
 
-            let _tray = TrayIconBuilder::new()
+            let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
                 .tooltip("EvoNet Desktop — Vietnamese AI Copilot")
                 .on_menu_event(|app_handle, event| match event.id.as_ref() {
@@ -122,8 +149,11 @@ pub fn run() {
                         app_handle.exit(0);
                     }
                     _ => {}
-                })
-                .build(app)?;
+                });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _tray = tray_builder.build(app)?;
 
             // 2. Register System-Wide Quick Copilot Shortcut
             let _ = register_quickbar_shortcut(app.handle(), &initial_shortcut);
@@ -165,6 +195,7 @@ pub fn run() {
             commands::delete_session,
             commands::get_session_messages,
             commands::send_chat_message,
+            commands::cancel_chat_stream,
             commands::ingest_local_file,
             commands::list_local_documents,
             commands::delete_local_document,
@@ -181,6 +212,7 @@ pub fn run() {
             commands::enterprise_connect_info,
             commands::enterprise_login_password,
             commands::enterprise_login_oidc,
+            commands::enterprise_complete_oidc_handoff,
             commands::enterprise_get_bootstrap,
             commands::enterprise_disconnect,
             commands::enterprise_decide_mcp_approval,
@@ -205,7 +237,15 @@ pub fn run() {
             commands::install_signed_update,
             commands::get_office_bridge_status,
             commands::rotate_office_bridge_token,
+            commands::get_pqc_pin_status,
+            commands::reset_pqc_pin,
+            commands::get_dpo_outbox_status,
+            commands::retry_dpo_outbox,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running EvoNet Desktop");
+        .run(tauri::generate_context!());
+
+    if let Err(err) = result {
+        eprintln!("[EvoNet Desktop] Lỗi khởi chạy ứng dụng: {}", err);
+        std::process::exit(1);
+    }
 }

@@ -6,6 +6,10 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use sysinfo::System;
 use thiserror::Error;
@@ -267,6 +271,39 @@ async fn probe_health(client: &reqwest::Client, url: &str, bearer: Option<&str>)
     }
 }
 
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false)
+}
+
+async fn next_stream_chunk_or_cancel<S, T>(
+    stream: &mut S,
+    cancel: Option<&AtomicBool>,
+) -> Option<T>
+where
+    S: futures_util::Stream<Item = T> + Unpin,
+{
+    if is_cancelled(cancel) {
+        return None;
+    }
+    let Some(flag) = cancel else {
+        return stream.next().await;
+    };
+    loop {
+        if flag.load(Ordering::SeqCst) {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            item = stream.next() => return item,
+            _ = tokio::time::sleep(Duration::from_millis(40)) => {
+                if flag.load(Ordering::SeqCst) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// Stream a chat completion from Ollama (`/api/chat` NDJSON) OR OpenAI-compatible `llama-server`/`mlx_lm.server` (`/v1/chat/completions` SSE).
 pub async fn stream_local_chat(
     cfg: &LocalRuntimeConfig,
@@ -276,20 +313,43 @@ pub async fn stream_local_chat(
     temperature: f32,
     tx: mpsc::Sender<ChatStreamEvent>,
 ) -> Result<String, EngineError> {
+    stream_local_chat_with_cancel(cfg, runtime, model, messages, temperature, tx, None).await
+}
+
+/// Stream a local chat completion with cooperative cancellation support.
+pub async fn stream_local_chat_with_cancel(
+    cfg: &LocalRuntimeConfig,
+    runtime: &str, // "ollama" | "llama_cpp" | "apple_mlx"
+    model: &str,
+    messages: &[LocalChatMessage],
+    temperature: f32,
+    tx: mpsc::Sender<ChatStreamEvent>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<String, EngineError> {
+    if is_cancelled(cancel.as_deref()) {
+        let _ = tx
+            .send(ChatStreamEvent::Done {
+                full_text: String::new(),
+                model: model.to_string(),
+                trace_id: None,
+            })
+            .await;
+        return Ok(String::new());
+    }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| EngineError::Connection(e.to_string()))?;
 
     if runtime == "ollama" {
-        stream_ollama_chat(&client, &cfg.ollama_url, model, messages, temperature, tx).await
+        stream_ollama_chat(&client, &cfg.ollama_url, model, messages, temperature, tx, cancel).await
     } else {
-        let (base, bearer) = if runtime == "apple_mlx" {
-            (&cfg.mlx_server_url, None)
+        let endpoint = if runtime == "apple_mlx" {
+            (cfg.mlx_server_url.as_str(), None)
         } else {
-            (&cfg.llama_server_url, cfg.llama_server_api_key.as_deref())
+            (cfg.llama_server_url.as_str(), cfg.llama_server_api_key.as_deref())
         };
-        stream_openai_compat_chat(&client, base, bearer, model, messages, temperature, tx).await
+        stream_openai_compat_chat(&client, endpoint, model, messages, temperature, tx, cancel).await
     }
 }
 
@@ -300,6 +360,7 @@ async fn stream_ollama_chat(
     messages: &[LocalChatMessage],
     temperature: f32,
     tx: mpsc::Sender<ChatStreamEvent>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<String, EngineError> {
     let url = format!("{}/api/chat", ollama_url.trim_end_matches('/'));
     let payload = serde_json::json!({
@@ -334,10 +395,13 @@ async fn stream_ollama_chat(
     let mut buf = String::new();
     let mut full_text = String::new();
 
-    while let Some(chunk_res) = stream.next().await {
+    while let Some(chunk_res) = next_stream_chunk_or_cancel(&mut stream, cancel.as_deref()).await {
         let bytes = chunk_res.map_err(|e| EngineError::Runtime(e.to_string()))?;
         buf.push_str(&String::from_utf8_lossy(&bytes));
         while let Some(pos) = buf.find('\n') {
+            if is_cancelled(cancel.as_deref()) {
+                break;
+            }
             let line = buf[..pos].trim().to_string();
             buf.drain(..=pos);
             if line.is_empty() {
@@ -360,6 +424,9 @@ async fn stream_ollama_chat(
                 }
             }
         }
+        if is_cancelled(cancel.as_deref()) {
+            break;
+        }
     }
 
     let _ = tx
@@ -374,13 +441,14 @@ async fn stream_ollama_chat(
 
 async fn stream_openai_compat_chat(
     client: &reqwest::Client,
-    base_url: &str,
-    bearer_api_key: Option<&str>,
+    endpoint: (&str, Option<&str>),
     model: &str,
     messages: &[LocalChatMessage],
     temperature: f32,
     tx: mpsc::Sender<ChatStreamEvent>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<String, EngineError> {
+    let (base_url, bearer_api_key) = endpoint;
     let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
     let payload = serde_json::json!({
         "model": model,
@@ -413,10 +481,13 @@ async fn stream_openai_compat_chat(
     let mut buf = String::new();
     let mut full_text = String::new();
 
-    while let Some(chunk_res) = stream.next().await {
+    while let Some(chunk_res) = next_stream_chunk_or_cancel(&mut stream, cancel.as_deref()).await {
         let bytes = chunk_res.map_err(|e| EngineError::Runtime(e.to_string()))?;
         buf.push_str(&String::from_utf8_lossy(&bytes));
         while let Some(pos) = buf.find('\n') {
+            if is_cancelled(cancel.as_deref()) {
+                break;
+            }
             let line = buf[..pos].trim().to_string();
             buf.drain(..=pos);
             let Some(data) = line.strip_prefix("data:") else {
@@ -444,6 +515,9 @@ async fn stream_openai_compat_chat(
                     }
                 }
             }
+        }
+        if is_cancelled(cancel.as_deref()) {
+            break;
         }
     }
 

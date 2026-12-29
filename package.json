@@ -14,6 +14,7 @@
     "tauri:build": "tauri build",
     "tauri:build:signed": "tauri build --config src-tauri/tauri.updater.conf.json",
     "dev:bridge": "cargo run -p evonet-dev-server",
+    "test": "node scripts/run-tests.mjs",
     "test:core": "cargo test --workspace"
   },
   "dependencies": {

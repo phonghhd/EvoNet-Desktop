@@ -154,17 +154,17 @@ pub fn derive_pqc_hybrid_public_keys(secret: &str) -> PqcHybridPublicKeyBundle {
     let mut ed_hasher = Sha256::new();
     ed_hasher.update(ED25519_KEY_DOMAIN);
     ed_hasher.update(secret.as_bytes());
-    let ed_seed: [u8; 32] = ed_hasher.finalize().into();
+    let ed_seed = Zeroizing::new(<[u8; 32]>::from(ed_hasher.finalize()));
     let ed_sk = EdSigningKey::from_bytes(&ed_seed);
     let ed_pub_hex = hex::encode(ed_sk.verifying_key().to_bytes());
 
     let mut ml_hasher = Sha256::new();
     ml_hasher.update(MLDSA65_KEY_DOMAIN);
     ml_hasher.update(secret.as_bytes());
-    let ml_seed: [u8; 32] = ml_hasher.finalize().into();
+    let ml_seed = Zeroizing::new(<[u8; 32]>::from(ml_hasher.finalize()));
     let (ml_pk, _ml_sk) = ml_dsa_65::KG::keygen_from_seed(&ml_seed);
     let ml_pk_bytes = ml_pk.into_bytes();
-    let fp = hex::encode(Sha256::digest(&ml_pk_bytes))[..16].to_string();
+    let fp = hex::encode(Sha256::digest(ml_pk_bytes))[..16].to_string();
 
     PqcHybridPublicKeyBundle {
         scheme: PQC_HYBRID_SCHEME.to_string(),
@@ -185,7 +185,7 @@ pub fn sign_pqc_hybrid_envelope(
     let mut ed_hasher = Sha256::new();
     ed_hasher.update(ED25519_KEY_DOMAIN);
     ed_hasher.update(secret.as_bytes());
-    let ed_seed: [u8; 32] = ed_hasher.finalize().into();
+    let ed_seed = Zeroizing::new(<[u8; 32]>::from(ed_hasher.finalize()));
     let ed_sk = EdSigningKey::from_bytes(&ed_seed);
     let ed_pub_hex = hex::encode(ed_sk.verifying_key().to_bytes());
     let ed_sig_hex = hex::encode(ed_sk.sign(&msg).to_bytes());
@@ -193,7 +193,7 @@ pub fn sign_pqc_hybrid_envelope(
     let mut ml_hasher = Sha256::new();
     ml_hasher.update(MLDSA65_KEY_DOMAIN);
     ml_hasher.update(secret.as_bytes());
-    let ml_seed: [u8; 32] = ml_hasher.finalize().into();
+    let ml_seed = Zeroizing::new(<[u8; 32]>::from(ml_hasher.finalize()));
     let (ml_pk, ml_sk) = ml_dsa_65::KG::keygen_from_seed(&ml_seed);
     let ml_sig = ml_sk
         .try_sign(&msg, &[])
@@ -375,19 +375,19 @@ impl HybridKemKeypair {
         let mut x_h = Sha256::new();
         x_h.update(X25519_KEM_KEY_DOMAIN);
         x_h.update(seed_secret.as_bytes());
-        let x_seed: [u8; 32] = x_h.finalize().into();
-        let x25519_sk = X25519StaticSecret::from(x_seed);
+        let x_seed = Zeroizing::new(<[u8; 32]>::from(x_h.finalize()));
+        let x25519_sk = X25519StaticSecret::from(*x_seed);
         let x25519_pk_raw = X25519PublicKey::from(&x25519_sk).to_bytes();
 
         let mut m_h = Sha512::new();
         m_h.update(MLKEM768_KEM_KEY_DOMAIN);
         m_h.update(seed_secret.as_bytes());
-        let m_seed: [u8; 64] = m_h.finalize().into();
-        let mut d = [0u8; 32];
-        let mut z = [0u8; 32];
+        let m_seed = Zeroizing::new(<[u8; 64]>::from(m_h.finalize()));
+        let mut d = Zeroizing::new([0u8; 32]);
+        let mut z = Zeroizing::new([0u8; 32]);
         d.copy_from_slice(&m_seed[..32]);
         z.copy_from_slice(&m_seed[32..]);
-        let (ek, dk) = ml_kem_768::KG::keygen_from_seed(d, z);
+        let (ek, dk) = ml_kem_768::KG::keygen_from_seed(*d, *z);
         let mlkem_ek_raw = ek.into_bytes();
 
         let mut h = Sha256::new();
@@ -614,6 +614,36 @@ pub struct LocalVaultCipher {
 }
 
 impl LocalVaultCipher {
+    fn write_keyfile_atomic_0600(profile_dir: &Path, key_file: &Path, encoded: &str) -> Result<(), PqcError> {
+        use std::io::Write as _;
+        let tmp_name = format!(".vault.dek.tmp.{}", uuid::Uuid::new_v4().simple());
+        let tmp_path = profile_dir.join(tmp_name);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        if let Err(e) = f.write_all(encoded.as_bytes()).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(PqcError::Io(e));
+        }
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+        if let Err(e) = fs::rename(&tmp_path, key_file) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(PqcError::Io(e));
+        }
+        Ok(())
+    }
+
     pub fn open_or_create(profile_dir: &Path, profile_id: &str) -> Result<Self, PqcError> {
         fs::create_dir_all(profile_dir)?;
         let key_file = profile_dir.join(".vault.dek");
@@ -621,7 +651,9 @@ impl LocalVaultCipher {
         #[cfg(feature = "os-keychain")]
         if let Ok(entry) = keyring::Entry::new("vn.evonet.desktop.vault", profile_id) {
             if let Ok(b64) = entry.get_password() {
+                let b64 = Zeroizing::new(b64);
                 if let Ok(raw) = B64.decode(b64.trim()) {
+                    let raw = Zeroizing::new(raw);
                     if raw.len() == 32 {
                         let mut k = Zeroizing::new([0u8; 32]);
                         k.copy_from_slice(&raw);
@@ -636,10 +668,11 @@ impl LocalVaultCipher {
         }
 
         if key_file.is_file() {
-            let txt = fs::read_to_string(&key_file)?;
-            let raw = B64
-                .decode(txt.trim())
-                .map_err(|e| PqcError::Crypto(format!("Corrupted local vault keyfile: {}", e)))?;
+            let txt = Zeroizing::new(fs::read_to_string(&key_file)?);
+            let raw = Zeroizing::new(
+                B64.decode(txt.trim())
+                    .map_err(|e| PqcError::Crypto(format!("Corrupted local vault keyfile: {}", e)))?,
+            );
             if raw.len() == 32 {
                 let mut k = Zeroizing::new([0u8; 32]);
                 k.copy_from_slice(&raw);
@@ -662,22 +695,31 @@ impl LocalVaultCipher {
 
         let mut fresh = Zeroizing::new([0u8; 32]);
         rand::rngs::OsRng.fill_bytes(fresh.as_mut());
-        let encoded = B64.encode(fresh.as_ref());
+        let encoded = Zeroizing::new(B64.encode(fresh.as_ref()));
 
+        // P0-1: Always round-trip verify OS Keychain persistence before trusting it;
+        // if keychain fails or doesn't persist (e.g. headless Linux without D-Bus Secret Service),
+        // atomically fall back to a 0o600 `.vault.dek` file so launch #2 never crash-loops!
         #[cfg(feature = "os-keychain")]
         let stored_in_keychain = keyring::Entry::new("vn.evonet.desktop.vault", profile_id)
-            .and_then(|e| e.set_password(&encoded))
-            .is_ok();
+            .ok()
+            .map(|e| {
+                if e.set_password(encoded.as_str()).is_err() {
+                    return false;
+                }
+                e.get_password()
+                    .map(|v| {
+                        let v = Zeroizing::new(v);
+                        v.as_str() == encoded.as_str()
+                    })
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
         #[cfg(not(feature = "os-keychain"))]
         let stored_in_keychain = false;
 
         if !stored_in_keychain {
-            fs::write(&key_file, encoded.as_bytes())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600));
-            }
+            Self::write_keyfile_atomic_0600(profile_dir, &key_file, encoded.as_str())?;
         }
 
         Ok(Self {
@@ -753,6 +795,39 @@ impl LocalVaultCipher {
             Ok(pt) => String::from_utf8(pt).unwrap_or_else(|_| stored.to_string()),
             Err(_) => "[🔒 Dữ liệu mã hóa không thể giải mã — sai khóa Vault]".to_string(),
         }
+    }
+
+    /// Strict fail-closed decryption for security-critical vault entries (PQC pins, tokens, offline TTL).
+    /// Rejects missing `enc:v1:` prefix, malformed encodings, wrong AAD, or authentication tag failures.
+    pub fn decrypt_text_strict(&self, stored: &str, aad: &str) -> Result<String, PqcError> {
+        let rest = stored.strip_prefix(ENC_PREFIX).ok_or_else(|| {
+            PqcError::Verification("Missing required 'enc:v1:' vault ciphertext prefix (fail-closed)".to_string())
+        })?;
+        let (nonce_b64, ct_b64) = rest
+            .split_once(':')
+            .ok_or_else(|| PqcError::Verification("Malformed vault ciphertext framing".to_string()))?;
+        let nonce_bytes = B64
+            .decode(nonce_b64)
+            .map_err(|e| PqcError::Verification(format!("Invalid vault nonce base64: {}", e)))?;
+        let ct_bytes = B64
+            .decode(ct_b64)
+            .map_err(|e| PqcError::Verification(format!("Invalid vault ciphertext base64: {}", e)))?;
+        if nonce_bytes.len() != 12 {
+            return Err(PqcError::Verification("Invalid vault AES-GCM nonce length".to_string()));
+        }
+        let cipher = Aes256Gcm::new_from_slice(self.key.as_ref())
+            .map_err(|e| PqcError::Crypto(e.to_string()))?;
+        let pt = cipher
+            .decrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: &ct_bytes,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| PqcError::Verification("Vault AES-256-GCM authentication failed".to_string()))?;
+        String::from_utf8(pt)
+            .map_err(|e| PqcError::Verification(format!("Vault decrypted bytes are not valid UTF-8: {}", e)))
     }
 
     pub fn is_encrypted(stored: &str) -> bool {
@@ -853,7 +928,31 @@ mod tests {
         assert!(LocalVaultCipher::is_encrypted(&enc));
         assert!(!enc.contains("Bí mật"));
         assert_eq!(vault.decrypt_text(&enc, "messages:m1"), "Bí mật tài chính Q4");
-        // Legacy plaintext passes through transparently
+        // Legacy plaintext passes through transparently in non-strict decrypt_text
         assert_eq!(vault.decrypt_text("legacy text", "messages:m2"), "legacy text");
+
+        // Strict fail-closed decryption MUST reject stripped enc:v1:, tampered ciphertext, and wrong AAD
+        assert_eq!(
+            vault.decrypt_text_strict(&enc, "messages:m1").unwrap(),
+            "Bí mật tài chính Q4"
+        );
+        assert!(vault.decrypt_text_strict("stripped_plaintext_pin", "kv_settings:pqc_pin:1").is_err());
+        assert!(vault.decrypt_text_strict(&enc, "messages:wrong_aad").is_err());
+        let mut tampered = enc.clone();
+        tampered.push('A');
+        assert!(vault.decrypt_text_strict(&tampered, "messages:m1").is_err());
+
+        // Launch #2 reopens the same vault cleanly and decrypts existing ciphertext
+        let vault2 = LocalVaultCipher::open_or_create(tmp.path(), "personal").unwrap();
+        assert_eq!(
+            vault2.decrypt_text_strict(&enc, "messages:m1").unwrap(),
+            "Bí mật tài chính Q4"
+        );
+        #[cfg(unix)]
+        if vault.key_file().is_file() {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(vault.key_file()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, ".vault.dek must be strictly 0600");
+        }
     }
 }

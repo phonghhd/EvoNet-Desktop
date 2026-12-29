@@ -1,4 +1,4 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import { bridge } from "../lib/bridge";
 import type { AppMode, DlpScanResult } from "../lib/types";
 
@@ -28,11 +28,21 @@ export function DpoFeedbackBar({
   const [corrected, setCorrected] = useState(response);
   const [dlpCheck, setDlpCheck] = useState<DlpScanResult | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [statusError, setStatusError] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  // Sync editor buffer whenever `response` or `messageId` changes (e.g. QuickBar reuse or streaming completion)
+  useEffect(() => {
+    setCorrected(response);
+    setRating(initialRating || null);
+    setStatusMsg(null);
+    setStatusError(false);
+  }, [response, messageId, initialRating]);
 
   async function submit(nextRating: "up" | "down", correctedText?: string) {
     setBusy(true);
     setStatusMsg(null);
+    setStatusError(false);
     try {
       const res = await bridge.submitDpoFeedback(messageId, {
         prompt,
@@ -45,8 +55,10 @@ export function DpoFeedbackBar({
       });
       setRating(nextRating);
       setEditing(false);
+      setStatusError(false);
       setStatusMsg(res.message);
     } catch (e) {
+      setStatusError(true);
       setStatusMsg(`Lỗi gửi phản hồi: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setBusy(false);
@@ -98,7 +110,12 @@ export function DpoFeedbackBar({
           ✏️ {mode === "enterprise" ? "Sửa để dạy AI (DPO)" : "Ghi chú bản chuẩn"}
         </button>
         {statusMsg && (
-          <span style="font-size:11.5px;color:var(--ok);margin-left:4px;">{statusMsg}</span>
+          <span
+            role={statusError ? "alert" : "status"}
+            style={`font-size:11.5px;color:${statusError ? "var(--danger)" : "var(--ok)"};margin-left:4px;`}
+          >
+            {statusMsg}
+          </span>
         )}
       </div>
 

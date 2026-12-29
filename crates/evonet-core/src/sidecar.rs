@@ -189,11 +189,19 @@ impl ManagedSidecarManager {
         if !model_path.is_file() {
             return Err(format!("Không tìm thấy file model GGUF: {}", model_path.display()));
         }
+        if !model_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("gguf"))
+            .unwrap_or(false)
+        {
+            return Err("Tệp mô hình cho llama-server bắt buộc có phần mở rộng .gguf.".to_string());
+        }
 
         self.stop_llama_server();
 
         // P1: Protect local llama-server (127.0.0.1:<port>) with a per-launch CSPRNG API key
-        // so unrelated local processes or browser tabs cannot invoke the corporate GGUF model.
+        // passed via LLAMA_API_KEY env var (NEVER CLI argv, preventing /proc/<pid>/cmdline leak!).
         let mut raw_key = [0u8; 24];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw_key);
         let api_key = format!("evn_llama_{}", hex::encode(raw_key));
@@ -210,9 +218,8 @@ impl ManagedSidecarManager {
                 &ctx_size.max(2048).to_string(),
                 "-ngl",
                 &gpu_layers.to_string(),
-                "--api-key",
-                &api_key,
             ])
+            .env("LLAMA_API_KEY", &api_key)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

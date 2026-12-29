@@ -23,6 +23,93 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 type SharedCore = Arc<EvoNetCore>;
 
+const MAX_DEV_FILE_BYTES: u64 = 50 * 1024 * 1024;
+
+fn is_forbidden_dev_path(path: &std::path::Path) -> bool {
+    for comp in path.components() {
+        if let std::path::Component::Normal(os_seg) = comp {
+            let seg = os_seg.to_string_lossy();
+            let low = seg.to_ascii_lowercase();
+            if seg.starts_with('.')
+                || matches!(
+                    low.as_str(),
+                    ".ssh" | ".aws" | ".docker" | ".gnupg" | ".kube" | ".vault.dek" | "evonet.db" | "evonet.db-wal" | "evonet.db-shm"
+                )
+            {
+                return true;
+            }
+        }
+    }
+    let full_low = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let blocked_prefixes = [
+        "/etc/",
+        "/proc/",
+        "/sys/",
+        "/dev/",
+        "/boot/",
+        "/root/",
+        "/private/etc/",
+        "/private/var/db/",
+        "c:/windows/",
+        "c:/programdata/evonet/",
+    ];
+    blocked_prefixes.iter().any(|p| full_low.starts_with(p))
+        || matches!(full_low.as_str(), "/etc" | "/proc" | "/sys" | "/dev" | "/root")
+}
+
+fn validate_dev_file_path(
+    raw: &str,
+    max_bytes: Option<u64>,
+    required_ext: Option<&str>,
+) -> Result<PathBuf, (StatusCode, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err((StatusCode::BAD_REQUEST, "Đường dẫn tệp không hợp lệ.".to_string()));
+    }
+    let raw_path = PathBuf::from(trimmed);
+    if is_forbidden_dev_path(&raw_path) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Từ chối đọc tệp ẩn hoặc đường dẫn hệ thống nhạy cảm (.ssh, .aws, .docker, /etc, .vault.dek).".to_string(),
+        ));
+    }
+    let canon = std::fs::canonicalize(&raw_path)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Không tìm thấy tệp '{}': {}", trimmed, e)))?;
+    if is_forbidden_dev_path(&canon) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Từ chối tệp đích ẩn hoặc thư mục hệ thống nhạy cảm (chặn symlink escape).".to_string(),
+        ));
+    }
+    let meta = std::fs::metadata(&canon)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Không đọc được metadata tệp: {}", e)))?;
+    if !meta.is_file() {
+        return Err((StatusCode::BAD_REQUEST, "Đường dẫn phải trỏ tới một tệp hợp lệ.".to_string()));
+    }
+    if let Some(limit) = max_bytes {
+        if meta.len() > limit {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("Tệp vượt quá giới hạn tối đa {} MB.", limit / (1024 * 1024)),
+            ));
+        }
+    }
+    if let Some(ext) = required_ext {
+        let got = canon
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if got != ext.to_ascii_lowercase() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Tệp bắt buộc có phần mở rộng .{}", ext),
+            ));
+        }
+    }
+    Ok(canon)
+}
+
 fn err_json(code: StatusCode, msg: impl ToString) -> (StatusCode, Json<serde_json::Value>) {
     (code, Json(serde_json::json!({ "error": msg.to_string() })))
 }
@@ -118,12 +205,25 @@ async fn get_messages(
 
 #[derive(Deserialize)]
 struct ChatStreamReq {
+    stream_id: Option<String>,
     session_id: String,
     message: String,
     runtime: Option<String>,
     model: Option<String>,
     enable_rag: Option<bool>,
     use_mcp_tools: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ChatCancelReq {
+    stream_id: String,
+}
+
+async fn post_chat_cancel(
+    State(core): State<SharedCore>,
+    Json(req): Json<ChatCancelReq>,
+) -> impl IntoResponse {
+    Json(serde_json::json!({ "cancelled": core.cancel_chat_stream(&req.stream_id) }))
 }
 
 async fn post_chat_stream(
@@ -137,18 +237,26 @@ async fn post_chat_stream(
         let model = req.model.unwrap_or_else(|| "qwen2.5:7b".to_string());
         let enable_rag = req.enable_rag.unwrap_or(true);
         let use_mcp = req.use_mcp_tools.unwrap_or(false);
-        if let Err(e) = core_bg
-            .send_chat_stream(
-                &req.session_id,
-                &req.message,
-                &runtime,
-                &model,
-                enable_rag,
-                use_mcp,
+        let stream_id = req.stream_id.clone().filter(|s| !s.trim().is_empty());
+        let cancel_flag = stream_id.as_deref().map(|sid| core_bg.register_stream_cancel(sid));
+        let res = core_bg
+            .send_chat_stream_with_cancel(
+                evonet_core::ChatStreamRequest {
+                    session_id: &req.session_id,
+                    user_message: &req.message,
+                    runtime: &runtime,
+                    model: &model,
+                    enable_rag,
+                    use_mcp_tools: use_mcp,
+                },
                 tx.clone(),
+                cancel_flag,
             )
-            .await
-        {
+            .await;
+        if let Some(ref sid) = stream_id {
+            core_bg.clear_stream_cancel(sid);
+        }
+        if let Err(e) = res {
             let _ = tx
                 .send(evonet_core::types::ChatStreamEvent::Error {
                     message: e.to_string(),
@@ -193,8 +301,11 @@ async fn post_ingest_path(
     State(core): State<SharedCore>,
     Json(req): Json<IngestPathReq>,
 ) -> impl IntoResponse {
-    let raw_path = PathBuf::from(&req.path);
-    let ext = raw_path
+    let safe_path = match validate_dev_file_path(&req.path, Some(MAX_DEV_FILE_BYTES), None) {
+        Ok(p) => p,
+        Err((code, msg)) => return err_json(code, msg),
+    };
+    let ext = safe_path
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
@@ -210,16 +321,7 @@ async fn post_ingest_path(
             "Chỉ cho phép nạp tài liệu/ảnh hợp lệ (.pdf, .docx, .xlsx, .xls, .csv, .txt, .md, .png, .jpg, .webp, .tiff).",
         );
     }
-    if raw_path
-        .components()
-        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-    {
-        return err_json(
-            StatusCode::FORBIDDEN,
-            "Từ chối nạp tệp ẩn hoặc đường dẫn nhạy cảm (.ssh/.env/...).",
-        );
-    }
-    match core.ingest_local_file(&raw_path).await {
+    match core.ingest_local_file(&safe_path).await {
         Ok(doc) => (StatusCode::OK, Json(serde_json::to_value(doc).unwrap())),
         Err(e) => err_json(StatusCode::BAD_REQUEST, e),
     }
@@ -519,15 +621,12 @@ async fn post_ocr_extract(
     State(core): State<SharedCore>,
     Json(req): Json<OcrFileReq>,
 ) -> impl IntoResponse {
-    let raw_path = PathBuf::from(&req.path);
-    if raw_path
-        .components()
-        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-    {
-        return err_json(StatusCode::FORBIDDEN, "Từ chối đọc tệp ẩn hoặc đường dẫn nhạy cảm.");
-    }
+    let safe_path = match validate_dev_file_path(&req.path, Some(MAX_DEV_FILE_BYTES), None) {
+        Ok(p) => p,
+        Err((code, msg)) => return err_json(code, msg),
+    };
     match core
-        .ocr_document_file(&raw_path, req.preferred_engine.as_deref())
+        .ocr_document_file(&safe_path, req.preferred_engine.as_deref())
         .await
     {
         Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
@@ -546,16 +645,13 @@ async fn post_vision_analyze(
     State(core): State<SharedCore>,
     Json(req): Json<VisionAnalyzeReq>,
 ) -> impl IntoResponse {
-    let raw_path = PathBuf::from(&req.path);
-    if raw_path
-        .components()
-        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-    {
-        return err_json(StatusCode::FORBIDDEN, "Từ chối đọc tệp ẩn hoặc đường dẫn nhạy cảm.");
-    }
+    let safe_path = match validate_dev_file_path(&req.path, Some(MAX_DEV_FILE_BYTES), None) {
+        Ok(p) => p,
+        Err((code, msg)) => return err_json(code, msg),
+    };
     match core
         .vision_analyze_document(
-            &raw_path,
+            &safe_path,
             req.auto_deskew.unwrap_or(true),
             req.mask_visual_pii.unwrap_or(false),
         )
@@ -580,16 +676,13 @@ async fn post_vision_redact_pii(
     State(core): State<SharedCore>,
     Json(req): Json<VisionRedactReq>,
 ) -> impl IntoResponse {
-    let raw_path = PathBuf::from(&req.path);
-    if raw_path
-        .components()
-        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-    {
-        return err_json(StatusCode::FORBIDDEN, "Từ chối đọc tệp ẩn hoặc đường dẫn nhạy cảm.");
-    }
+    let safe_path = match validate_dev_file_path(&req.path, Some(MAX_DEV_FILE_BYTES), None) {
+        Ok(p) => p,
+        Err((code, msg)) => return err_json(code, msg),
+    };
     match core
         .vision_redact_image_pii(
-            &raw_path,
+            &safe_path,
             req.mask_faces.unwrap_or(true),
             req.mask_stamps.unwrap_or(true),
             req.mask_signatures.unwrap_or(true),
@@ -618,6 +711,28 @@ async fn post_office_bridge_rotate(State(core): State<SharedCore>) -> impl IntoR
     }
 }
 
+async fn get_pqc_pin_status(State(core): State<SharedCore>) -> impl IntoResponse {
+    Json(core.pqc_pin_status())
+}
+
+async fn post_pqc_pin_reset(State(core): State<SharedCore>) -> impl IntoResponse {
+    match core.reset_pqc_pin() {
+        Ok(st) => (StatusCode::OK, Json(serde_json::to_value(st).unwrap())),
+        Err(e) => err_json(StatusCode::FORBIDDEN, e),
+    }
+}
+
+async fn get_dpo_outbox_status(State(core): State<SharedCore>) -> impl IntoResponse {
+    Json(core.dpo_outbox_status())
+}
+
+async fn post_dpo_outbox_retry(State(core): State<SharedCore>) -> impl IntoResponse {
+    match core.retry_dpo_outbox().await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 #[derive(Deserialize)]
 struct SidecarStartReq {
     model_path: String,
@@ -629,8 +744,12 @@ async fn post_sidecar_start(
     State(core): State<SharedCore>,
     Json(req): Json<SidecarStartReq>,
 ) -> impl IntoResponse {
+    let safe_model = match validate_dev_file_path(&req.model_path, None, Some("gguf")) {
+        Ok(p) => p,
+        Err((code, msg)) => return err_json(code, msg),
+    };
     match core.start_llama_sidecar(
-        &PathBuf::from(&req.model_path),
+        &safe_model,
         req.ctx_size.unwrap_or(4096),
         req.gpu_layers.unwrap_or(-1),
     ) {
@@ -669,7 +788,13 @@ async fn post_solution_legal(
     State(core): State<SharedCore>,
     Json(req): Json<LegalReviewInputReq>,
 ) -> impl IntoResponse {
-    let fp = req.file_path.as_deref().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+    let fp = match req.file_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => match validate_dev_file_path(p, Some(MAX_DEV_FILE_BYTES), None) {
+            Ok(safe) => Some(safe),
+            Err((code, msg)) => return err_json(code, msg),
+        },
+        None => None,
+    };
     match core
         .review_vn_contract(
             req.text.as_deref(),
@@ -694,7 +819,13 @@ async fn post_solution_extract(
     State(core): State<SharedCore>,
     Json(req): Json<ExtractInputReq>,
 ) -> impl IntoResponse {
-    let fp = req.file_path.as_deref().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+    let fp = match req.file_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => match validate_dev_file_path(p, Some(MAX_DEV_FILE_BYTES), None) {
+            Ok(safe) => Some(safe),
+            Err((code, msg)) => return err_json(code, msg),
+        },
+        None => None,
+    };
     match core
         .extract_vn_structured(
             req.text.as_deref(),
@@ -759,16 +890,31 @@ async fn localhost_csrf_and_token_guard(req: Request, next: Next) -> Response {
     if req.method() == Method::OPTIONS {
         return next.run(req).await;
     }
-    // 0. DNS rebinding protection: Host MUST be localhost / 127.0.0.1 / [::1]
-    if let Some(host_hdr) = req.headers().get("host").and_then(|v| v.to_str().ok()) {
-        let h = host_hdr.trim().to_ascii_lowercase();
-        let host_only = h
-            .strip_prefix('[')
-            .and_then(|s| s.split(']').next())
-            .unwrap_or_else(|| h.split(':').next().unwrap_or(""));
-        if !matches!(host_only, "127.0.0.1" | "localhost" | "::1") {
-            return err_json(StatusCode::FORBIDDEN, "Rejected non-loopback Host header (DNS rebinding protection).").into_response();
-        }
+    // 0. DNS rebinding protection: Host MUST be present, non-empty, and loopback (localhost / 127.0.0.1 / [::1])
+    let host_hdr = req
+        .headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if host_hdr.is_empty() {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "Rejected missing/empty Host header (DNS rebinding protection).",
+        )
+        .into_response();
+    }
+    let h = host_hdr.to_ascii_lowercase();
+    let host_only = h
+        .strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .unwrap_or_else(|| h.split(':').next().unwrap_or(""));
+    if !matches!(host_only, "127.0.0.1" | "localhost" | "::1") {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "Rejected non-loopback Host header (DNS rebinding protection).",
+        )
+        .into_response();
     }
     // 1. Block cross-site drive-by browser requests to 127.0.0.1:17420
     if let Some(sfs) = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
@@ -822,6 +968,7 @@ async fn main() {
         .route("/api/sessions/{id}", delete(delete_session))
         .route("/api/sessions/{id}/messages", get(get_messages))
         .route("/api/chat/stream", post(post_chat_stream))
+        .route("/api/chat/cancel", post(post_chat_cancel))
         .route("/api/documents", get(get_documents))
         .route("/api/documents/ingest-path", post(post_ingest_path))
         .route("/api/documents/{id}", delete(delete_document))
@@ -847,6 +994,10 @@ async fn main() {
         .route("/api/updater/check", get(get_updater_check))
         .route("/api/office-bridge/status", get(get_office_bridge))
         .route("/api/office-bridge/rotate-token", post(post_office_bridge_rotate))
+        .route("/api/security/pqc-pin", get(get_pqc_pin_status))
+        .route("/api/security/pqc-pin/reset", post(post_pqc_pin_reset))
+        .route("/api/dpo/outbox", get(get_dpo_outbox_status))
+        .route("/api/dpo/outbox/retry", post(post_dpo_outbox_retry))
         .route("/api/sidecar/start", post(post_sidecar_start))
         .route("/api/sidecar/stop", post(post_sidecar_stop))
         .route("/api/embeddings/download", post(post_onnx_download))

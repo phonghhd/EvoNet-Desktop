@@ -25,10 +25,12 @@ pub mod vn_text;
 use crate::dlp::EdgeDlpEngine;
 use crate::embeddings::{embedding_catalog, EmbeddingBundleStatus, LocalEmbedder};
 use crate::engines::{
-    curated_local_models, detect_hardware_profile, probe_local_engines, stream_local_chat,
-    LocalChatMessage, LocalRuntimeConfig,
+    curated_local_models, detect_hardware_profile, probe_local_engines,
+    stream_local_chat_with_cancel, LocalChatMessage, LocalRuntimeConfig,
 };
-use crate::enterprise::{EnterpriseClient, EnterpriseError, LoginResponse, TokenVault};
+use crate::enterprise::{
+    EnterpriseChatOptions, EnterpriseClient, EnterpriseError, LoginResponse, TokenVault,
+};
 use crate::mdm::{load_mdm_policy, MdmPolicy};
 use crate::model_hub::{
     curated_gguf_catalog, llama_server_binary_spec_for_host, DownloadManager, DownloadVerifyPolicy,
@@ -125,9 +127,42 @@ fn validate_custom_https_and_sha256(url: &str, expected_sha256: Option<&str>) ->
         })?;
     Ok(sha)
 }
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, RwLock,
+};
 use thiserror::Error;
 use tokio::sync::mpsc;
+
+#[derive(Debug, Clone)]
+struct OfficeBridgeRuntimeState {
+    running: bool,
+    port: u16,
+    tls_enabled: bool,
+    tls_cert_path: Option<String>,
+}
+
+impl Default for OfficeBridgeRuntimeState {
+    fn default() -> Self {
+        Self {
+            running: false,
+            port: office_bridge::DEFAULT_OFFICE_BRIDGE_PORT,
+            tls_enabled: false,
+            tls_cert_path: None,
+        }
+    }
+}
+
+/// Parameters for `EvoNetCore::send_chat_stream_with_cancel`.
+pub struct ChatStreamRequest<'a> {
+    pub session_id: &'a str,
+    pub user_message: &'a str,
+    pub runtime: &'a str,
+    pub model: &'a str,
+    pub enable_rag: bool,
+    pub use_mcp_tools: bool,
+}
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -153,14 +188,25 @@ pub struct EvoNetCore {
     personal_storage: ProfileStorage,
     enterprise_storage: RwLock<Option<ProfileStorage>>,
     pub dlp: EdgeDlpEngine,
-    embedder: RwLock<LocalEmbedder>,
+    embedder: RwLock<Arc<LocalEmbedder>>,
     runtime_cfg: RwLock<LocalRuntimeConfig>,
     pub sidecar: ManagedSidecarManager,
     pub downloads: DownloadManager,
     pub enterprise: EnterpriseClient,
     mdm_policy: Option<MdmPolicy>,
     office_bridge_token: RwLock<String>,
-    office_bridge_state: RwLock<(bool, u16)>,
+    office_bridge_state: RwLock<OfficeBridgeRuntimeState>,
+    active_streams: RwLock<HashMap<String, Arc<AtomicBool>>>,
+}
+
+fn urls_same_origin(a: &str, b: &str) -> bool {
+    let Ok(ua) = url::Url::parse(a) else {
+        return false;
+    };
+    let Ok(ub) = url::Url::parse(b) else {
+        return false;
+    };
+    ua.origin().ascii_serialization().eq_ignore_ascii_case(&ub.origin().ascii_serialization())
 }
 
 impl EvoNetCore {
@@ -204,11 +250,12 @@ impl EvoNetCore {
             desktop_version: env!("CARGO_PKG_VERSION").to_string(),
         };
         let runtime_cfg = LocalRuntimeConfig::new(&root);
-        let embedder = LocalEmbedder::new(
+        let embedder = Arc::new(LocalEmbedder::with_data_root(
+            root.clone(),
             root.join("models"),
             &saved_embed,
             runtime_cfg.ollama_url.clone(),
-        );
+        ));
         let vault = Arc::new(TokenVault::default());
         let enterprise = EnterpriseClient::new(vault, device_identity);
         let sidecar = ManagedSidecarManager::new(root.clone());
@@ -225,21 +272,27 @@ impl EvoNetCore {
         };
 
         // Apply OS-level Enterprise MDM policy.json (if deployed by IT) BEFORE restoring/connecting!
+        let mut mdm_norm_server: Option<String> = None;
         if let Some(ref mp) = mdm_policy {
             if let Some(ref srv) = mp.server_url {
                 if let Ok(norm_mdm) = enterprise.set_server_url(srv) {
-                    if let (Some(ref ed_pub), Some(ref ml_fp)) =
-                        (&mp.pqc_ed25519_pub_hex, &mp.pqc_mldsa65_fingerprint)
-                    {
+                    if let Some(ref ed_pub) = mp.pqc_ed25519_pub_hex {
+                        let ml_fp = mp.pqc_mldsa65_fingerprint.as_deref().unwrap_or("");
                         enterprise.pin_server_pqc_keys(&norm_mdm, ed_pub, ml_fp);
                     }
+                    mdm_norm_server = Some(norm_mdm);
                 }
             }
         }
 
         // Restore last Enterprise server URL & persisted TOFU/MDM PQC pin (token remains in OS Keychain)
         let mut ent_store = None;
-        if let Some(last_srv) = personal.get_setting("last_enterprise_server") {
+        let restore_candidate = if let Some(ref mdm_srv) = mdm_norm_server {
+            Some(mdm_srv.clone())
+        } else {
+            personal.get_setting("last_enterprise_server")
+        };
+        if let Some(last_srv) = restore_candidate {
             if let Ok(norm) = enterprise.set_server_url(&last_srv) {
                 // Only apply persisted TOFU pin if MDM didn't already pin an authoritative key for this server
                 if enterprise.get_pinned_pqc_keys(&norm).is_none() {
@@ -256,9 +309,21 @@ impl EvoNetCore {
             }
         }
 
+        // P0-12: When MDM disables Personal mode (`allow_personal_mode == Some(false)`),
+        // boot directly into `AppMode::Enterprise`!
+        let initial_mode = if mdm_policy
+            .as_ref()
+            .and_then(|m| m.allow_personal_mode)
+            == Some(false)
+        {
+            AppMode::Enterprise
+        } else {
+            AppMode::Personal
+        };
+
         Ok(Self {
             data_root: root,
-            mode: RwLock::new(AppMode::Personal),
+            mode: RwLock::new(initial_mode),
             active_tenant_id: RwLock::new(None),
             shortcut: RwLock::new(saved_shortcut),
             personal_storage: personal,
@@ -271,8 +336,37 @@ impl EvoNetCore {
             enterprise,
             mdm_policy,
             office_bridge_token: RwLock::new(office_tok),
-            office_bridge_state: RwLock::new((false, office_bridge::DEFAULT_OFFICE_BRIDGE_PORT)),
+            office_bridge_state: RwLock::new(OfficeBridgeRuntimeState::default()),
+            active_streams: RwLock::new(HashMap::new()),
         })
+    }
+
+    fn reapply_mdm_pins(&self) {
+        if let Some(ref mp) = self.mdm_policy {
+            if let Some(ref srv) = mp.server_url {
+                if let Ok(norm_mdm) = self.enterprise.set_server_url(srv) {
+                    if let Some(ref ed_pub) = mp.pqc_ed25519_pub_hex {
+                        let ml_fp = mp.pqc_mldsa65_fingerprint.as_deref().unwrap_or("");
+                        self.enterprise.pin_server_pqc_keys(&norm_mdm, ed_pub, ml_fp);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Enforce MDM `server_url` origin restriction (if deployed by IT).
+    pub fn enforce_mdm_server_origin(&self, raw_server_url: &str) -> Result<String, CoreError> {
+        let norm_target = enterprise::normalize_server_url(raw_server_url)?;
+        if let Some(mdm_srv) = self.mdm_policy.as_ref().and_then(|m| m.server_url.as_deref()) {
+            let norm_mdm = enterprise::normalize_server_url(mdm_srv)?;
+            if !urls_same_origin(&norm_target, &norm_mdm) {
+                return Err(CoreError::Message(format!(
+                    "Chính sách MDM Doanh nghiệp khóa máy chủ đích '{}' — từ chối kết nối tới '{}'.",
+                    norm_mdm, norm_target
+                )));
+            }
+        }
+        Ok(norm_target)
     }
 
     pub fn data_root(&self) -> &Path {
@@ -307,20 +401,69 @@ impl EvoNetCore {
             .set_setting("enterprise_last_verified_epoch", &now.to_string());
     }
 
+    /// P0-12 Fail-Closed Offline TTL check:
+    /// Returns `true` whenever an Enterprise profile is connected/configured and
+    /// `enterprise_last_verified_epoch` is missing, corrupted/unencrypted, tampered, or older than max TTL!
     pub fn is_enterprise_offline_expired(&self) -> bool {
-        let Some(raw) = self.personal_storage.get_setting("enterprise_last_verified_epoch") else {
+        let has_enterprise_profile = self.enterprise.has_active_session()
+            || self.enterprise.server_url().is_some()
+            || self
+                .enterprise_storage
+                .read()
+                .map(|g| g.is_some())
+                .unwrap_or(false)
+            || self
+                .personal_storage
+                .get_setting("last_enterprise_server")
+                .is_some();
+        if !has_enterprise_profile {
             return false;
+        }
+        let Some(raw) = self
+            .personal_storage
+            .get_setting("enterprise_last_verified_epoch")
+        else {
+            // Fail-closed: missing or tampered/stripped `enc:v1:` epoch!
+            return true;
         };
         let Ok(last_ts) = raw.trim().parse::<i64>() else {
-            return false;
+            return true;
         };
+        if last_ts <= 0 {
+            return true;
+        }
         let now = chrono::Utc::now().timestamp();
+        if last_ts > now + 300 {
+            // Reject future-dated / clock-rollback tampering
+            return true;
+        }
         let elapsed = now.saturating_sub(last_ts).max(0) as u64;
         elapsed > self.enterprise_max_offline_secs()
     }
 
+    fn has_active_enterprise_state(&self) -> bool {
+        self.enterprise.has_active_session()
+            || self
+                .enterprise_storage
+                .read()
+                .map(|g| g.is_some())
+                .unwrap_or(false)
+    }
+
+    /// Enforce offline TTL fail-closed across Enterprise data access & operations.
+    pub fn enforce_enterprise_offline_ttl(&self) -> Result<(), CoreError> {
+        if self.current_mode() == AppMode::Enterprise
+            && self.has_active_enterprise_state()
+            && self.is_enterprise_offline_expired()
+        {
+            let _ = self.perform_remote_wipe();
+            return Err(CoreError::Enterprise(EnterpriseError::RemoteWipeTriggered));
+        }
+        Ok(())
+    }
+
     /// Active heartbeat to verify Enterprise session status & enforce Remote Wipe / Offline TTL.
-    /// Returns `Ok(true)` if session is healthy (or not in Enterprise), `Ok(false)` if wiped/expired.
+    /// Returns `Ok(true)` if session is healthy (or not in Enterprise), `Ok(false)` if wiped/invalidated/expired.
     pub async fn enterprise_heartbeat(&self) -> Result<bool, CoreError> {
         if !self.enterprise.has_active_session() {
             return Ok(true);
@@ -328,10 +471,28 @@ impl EvoNetCore {
         match self.enterprise.refresh_session().await {
             Ok(_) => {
                 self.record_enterprise_verified_now();
+                let _ = self.flush_dpo_outbox().await;
                 Ok(true)
             }
             Err(EnterpriseError::RemoteWipeTriggered) => {
                 let _ = self.perform_remote_wipe();
+                Ok(false)
+            }
+            Err(EnterpriseError::Auth(401, _)) => {
+                // P0-12: Treat HTTP 401 as immediate session invalidation (clear token & drop active session)
+                self.enterprise.clear_local_session();
+                self.reapply_mdm_pins();
+                if self
+                    .mdm_policy
+                    .as_ref()
+                    .and_then(|m| m.allow_personal_mode)
+                    != Some(false)
+                {
+                    if let Ok(mut m) = self.mode.write() {
+                        *m = AppMode::Personal;
+                    }
+                }
+                self.set_active_tenant(None);
                 Ok(false)
             }
             Err(_) => {
@@ -425,6 +586,12 @@ impl EvoNetCore {
             .as_ref()
             .map(|b| b.desktop_policy.clone())
             .unwrap_or_default();
+        let mdm_allow_personal = self
+            .mdm_policy
+            .as_ref()
+            .and_then(|m| m.allow_personal_mode)
+            .unwrap_or(true);
+        let allow_personal_mode = mdm_allow_personal && dpol.allow_personal_mode;
         let pqc_doc = self.enterprise.cached_pqc_doc();
         let pqc_status = PqcSecurityStatus {
             local_vault_aes256_gcm: true,
@@ -453,8 +620,9 @@ impl EvoNetCore {
             active_tenant_id: self.active_tenant_id.read().ok().and_then(|g| g.clone()),
             dlp_enabled: pol.enabled,
             dlp_default_action: pol.default_action,
-            allow_personal_mode: dpol.allow_personal_mode,
+            allow_personal_mode,
             allow_local_fallback: dpol.allow_local_fallback,
+            mdm_enforced: self.mdm_policy.is_some(),
             pending_dpo_outbox: pending_dpo,
             shortcut: self
                 .shortcut
@@ -476,6 +644,7 @@ impl EvoNetCore {
             if let Some(ref store) = *guard {
                 return Ok(f(store)?);
             }
+            return Err(CoreError::Enterprise(EnterpriseError::NotConnected));
         }
         Ok(f(&self.personal_storage)?)
     }
@@ -512,6 +681,7 @@ impl EvoNetCore {
     // Sessions, Messages & Prompts
     // ------------------------------------------------------------------
     pub fn create_session(&self, title: &str, model: &str) -> Result<ChatSession, CoreError> {
+        self.enforce_enterprise_offline_ttl()?;
         let mode = self.current_mode();
         let tid = if mode == AppMode::Enterprise {
             self.active_tenant_id.read().ok().and_then(|g| g.clone())
@@ -522,14 +692,23 @@ impl EvoNetCore {
     }
 
     pub fn list_sessions(&self) -> Result<Vec<ChatSession>, CoreError> {
+        self.enforce_enterprise_offline_ttl()?;
+        if self.current_mode() == AppMode::Enterprise && !self.has_active_enterprise_state() {
+            return Ok(Vec::new());
+        }
         self.with_active_storage(|s| s.list_sessions(100))
     }
 
     pub fn get_messages(&self, session_id: &str) -> Result<Vec<ChatMessage>, CoreError> {
+        self.enforce_enterprise_offline_ttl()?;
+        if self.current_mode() == AppMode::Enterprise && !self.has_active_enterprise_state() {
+            return Ok(Vec::new());
+        }
         self.with_active_storage(|s| s.get_messages(session_id))
     }
 
     pub fn delete_session(&self, session_id: &str) -> Result<bool, CoreError> {
+        self.enforce_enterprise_offline_ttl()?;
         self.with_active_storage(|s| s.delete_session(session_id))
     }
 
@@ -571,9 +750,10 @@ impl EvoNetCore {
     }
 
     // ------------------------------------------------------------------
-    // Local Personal RAG (Drag-and-Drop PDF/DOCX/XLSX/Scan Images -> Instant Q&A)
+    // Local Hybrid RAG (Dual-Profile Isolated: Personal vs Enterprise SQLite!)
     // ------------------------------------------------------------------
     pub async fn ingest_local_file(&self, path: &Path) -> Result<LocalDocument, CoreError> {
+        self.enforce_enterprise_offline_ttl()?;
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -619,51 +799,79 @@ impl EvoNetCore {
             ));
         }
 
-        let embedder_cfg = {
-            let e = self.embedder.read().expect("embedder lock");
-            (e.status().preset_id, self.runtime_cfg.read().expect("cfg").ollama_url.clone())
-        };
-        let local_emb = LocalEmbedder::new(self.data_root.join("models"), &embedder_cfg.0, embedder_cfg.1);
+        // Reuse cached `self.embedder` (preserves loaded ONNX Runtime session across calls!)
+        let local_emb = Arc::clone(&*self.embedder.read().expect("embedder lock"));
 
         let mut vectors = Vec::with_capacity(chunks.len());
         for c in &chunks {
             vectors.push(local_emb.embed_passage(&c.text).await?);
         }
 
-        let doc = self.personal_storage.store_document_with_chunks(
-            &parsed.file_name,
-            &parsed.file_type,
-            parsed.size_bytes,
-            parsed.page_or_sheet_count,
-            parsed.needs_ocr,
-            parsed.legacy_font_converted,
-            &chunks,
-            &vectors,
-        )?;
+        let doc = self.with_active_storage(|store| {
+            store.store_document_with_chunks(
+                &parsed.file_name,
+                &parsed.file_type,
+                parsed.size_bytes,
+                parsed.page_or_sheet_count,
+                parsed.needs_ocr,
+                parsed.legacy_font_converted,
+                &chunks,
+                &vectors,
+            )
+        })?;
         Ok(doc)
     }
 
     pub fn list_local_documents(&self) -> Result<Vec<LocalDocument>, CoreError> {
-        Ok(self.personal_storage.list_documents()?)
+        self.enforce_enterprise_offline_ttl()?;
+        if self.current_mode() == AppMode::Enterprise && !self.has_active_enterprise_state() {
+            return Ok(Vec::new());
+        }
+        self.with_active_storage(|s| s.list_documents())
     }
 
     pub fn delete_local_document(&self, doc_id: &str) -> Result<bool, CoreError> {
-        Ok(self.personal_storage.delete_document(doc_id)?)
+        self.enforce_enterprise_offline_ttl()?;
+        self.with_active_storage(|s| s.delete_document(doc_id))
     }
 
     pub async fn search_local_rag(&self, query: &str, top_k: usize) -> Result<Vec<RagSearchHit>, CoreError> {
-        let (preset, ollama_url) = {
-            let e = self.embedder.read().expect("embedder lock");
-            (e.status().preset_id, self.runtime_cfg.read().expect("cfg").ollama_url.clone())
-        };
-        let local_emb = LocalEmbedder::new(self.data_root.join("models"), &preset, ollama_url);
+        self.enforce_enterprise_offline_ttl()?;
+        if self.current_mode() == AppMode::Enterprise && !self.has_active_enterprise_state() {
+            return Ok(Vec::new());
+        }
+        let local_emb = Arc::clone(&*self.embedder.read().expect("embedder lock"));
         let q_vec = local_emb.embed_query(query).await?;
-        Ok(self.personal_storage.hybrid_search(query, &q_vec, top_k)?)
+        self.with_active_storage(|s| s.hybrid_search(query, &q_vec, top_k))
     }
 
     // ------------------------------------------------------------------
     // Unified Chat Orchestrator (Personal Offline RAG vs Enterprise Studio)
     // ------------------------------------------------------------------
+    pub fn register_stream_cancel(&self, stream_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.active_streams.write() {
+            map.insert(stream_id.to_string(), Arc::clone(&flag));
+        }
+        flag
+    }
+
+    pub fn cancel_chat_stream(&self, stream_id: &str) -> bool {
+        if let Ok(map) = self.active_streams.read() {
+            if let Some(flag) = map.get(stream_id) {
+                flag.store(true, Ordering::SeqCst);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn clear_stream_cancel(&self, stream_id: &str) {
+        if let Ok(mut map) = self.active_streams.write() {
+            map.remove(stream_id);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn send_chat_stream(
         &self,
@@ -675,6 +883,35 @@ impl EvoNetCore {
         use_mcp_tools: bool,
         tx: mpsc::Sender<ChatStreamEvent>,
     ) -> Result<ChatMessage, CoreError> {
+        self.send_chat_stream_with_cancel(
+            ChatStreamRequest {
+                session_id,
+                user_message,
+                runtime,
+                model,
+                enable_rag,
+                use_mcp_tools,
+            },
+            tx,
+            None,
+        )
+        .await
+    }
+
+    pub async fn send_chat_stream_with_cancel(
+        &self,
+        req: ChatStreamRequest<'_>,
+        tx: mpsc::Sender<ChatStreamEvent>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<ChatMessage, CoreError> {
+        let ChatStreamRequest {
+            session_id,
+            user_message,
+            runtime,
+            model,
+            enable_rag,
+            use_mcp_tools,
+        } = req;
         let mode = self.current_mode();
 
         if mode == AppMode::Enterprise {
@@ -736,33 +973,81 @@ impl EvoNetCore {
                 .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
                 .collect();
 
+            // Intercept Enterprise RAG citations while forwarding all SSE events transparently
+            let (inner_tx, mut inner_rx) = mpsc::channel::<ChatStreamEvent>(64);
+            let fwd_tx = tx.clone();
+            let citation_collector = tokio::spawn(async move {
+                let mut collected: Vec<Citation> = Vec::new();
+                while let Some(ev) = inner_rx.recv().await {
+                    if let ChatStreamEvent::Citations { ref citations } = ev {
+                        collected.extend(citations.iter().cloned());
+                    }
+                    let _ = fwd_tx.send(ev).await;
+                }
+                collected
+            });
+
             let stream_res = if use_mcp_tools {
                 self.enterprise
-                    .stream_mcp_tool_chat(user_message, tid.as_deref(), &self.dlp, tx.clone())
+                    .stream_mcp_tool_chat_with_cancel(
+                        user_message,
+                        tid.as_deref(),
+                        &self.dlp,
+                        inner_tx,
+                        cancel.clone(),
+                    )
                     .await
             } else {
                 self.enterprise
-                    .stream_enterprise_chat(
+                    .stream_enterprise_chat_with_options(
                         user_message,
                         &history,
-                        tid.as_deref(),
-                        None,
-                        enable_rag,
+                        EnterpriseChatOptions {
+                            tenant_id: tid.as_deref(),
+                            system_prompt: None,
+                            model: if model.trim().is_empty() {
+                                None
+                            } else {
+                                Some(model)
+                            },
+                            enable_rag,
+                            cancel: cancel.clone(),
+                        },
                         &self.dlp,
-                        tx.clone(),
+                        inner_tx,
                     )
                     .await
             };
+            let captured_citations = citation_collector.await.unwrap_or_default();
 
             match stream_res {
                 Ok(reply) => {
+                    let was_cancelled = cancel
+                        .as_deref()
+                        .map(|f| f.load(Ordering::SeqCst))
+                        .unwrap_or(false);
+                    if was_cancelled && reply.trim().is_empty() {
+                        return Ok(ChatMessage {
+                            id: format!("cancelled-{}", uuid::Uuid::new_v4()),
+                            session_id: session_id.to_string(),
+                            role: "assistant".to_string(),
+                            content: String::new(),
+                            model: Some(model.to_string()),
+                            citations: captured_citations,
+                            dlp_action: Some(dlp_preview.action),
+                            dlp_masked_count: dlp_preview.total_matches,
+                            rating: None,
+                            corrected_answer: None,
+                            created_at: chrono::Utc::now().to_rfc3339(),
+                        });
+                    }
                     let msg = self.with_active_storage(|s| {
                         s.append_message(
                             session_id,
                             "assistant",
                             &reply,
                             Some(model),
-                            &[],
+                            &captured_citations,
                             Some(&dlp_preview.action),
                             dlp_preview.total_matches,
                         )
@@ -847,7 +1132,35 @@ impl EvoNetCore {
         if runtime == "llama_cpp" {
             self.sidecar.touch_activity();
         }
-        let reply = stream_local_chat(&cfg, runtime, model, &llm_messages, 0.5, tx).await?;
+        let reply = stream_local_chat_with_cancel(
+            &cfg,
+            runtime,
+            model,
+            &llm_messages,
+            0.5,
+            tx,
+            cancel.clone(),
+        )
+        .await?;
+        let was_cancelled = cancel
+            .as_deref()
+            .map(|f| f.load(Ordering::SeqCst))
+            .unwrap_or(false);
+        if was_cancelled && reply.trim().is_empty() {
+            return Ok(ChatMessage {
+                id: format!("cancelled-{}", uuid::Uuid::new_v4()),
+                session_id: session_id.to_string(),
+                role: "assistant".to_string(),
+                content: String::new(),
+                model: Some(model.to_string()),
+                citations,
+                dlp_action: None,
+                dlp_masked_count: 0,
+                rating: None,
+                corrected_answer: None,
+                created_at: chrono::Utc::now().to_rfc3339(),
+            });
+        }
         let assistant_msg = self.personal_storage.append_message(
             session_id,
             "assistant",
@@ -870,23 +1183,47 @@ impl EvoNetCore {
         password: &str,
         totp_code: Option<&str>,
     ) -> Result<BootstrapPayload, CoreError> {
+        let norm_srv = self.enforce_mdm_server_origin(server_url)?;
         let _login: LoginResponse = self
             .enterprise
-            .login_password(server_url, username, password, totp_code)
+            .login_password(&norm_srv, username, password, totp_code)
             .await?;
-        self.finalize_enterprise_connect(server_url).await
+        self.finalize_enterprise_connect(&norm_srv).await
     }
 
     pub async fn finalize_enterprise_connect(&self, server_url: &str) -> Result<BootstrapPayload, CoreError> {
-        let norm = self.enterprise.set_server_url(server_url)?;
+        let checked_norm = self.enforce_mdm_server_origin(server_url)?;
+        let norm = self.enterprise.set_server_url(&checked_norm)?;
         self.personal_storage
             .set_setting("last_enterprise_server", &norm)?;
 
-        // Load persisted TOFU/MDM PQC pin (if any) BEFORE verifying Studio's PQC KEM bundle!
+        // P0-12: Authoritative MDM PQC pin ALWAYS wins and MUST NEVER be overwritten by TOFU `saved_pin`!
+        let mdm_pin = self.mdm_policy.as_ref().and_then(|mp| {
+            let ed = mp.pqc_ed25519_pub_hex.as_deref()?;
+            let matches_srv = mp
+                .server_url
+                .as_deref()
+                .map(|s| {
+                    enterprise::normalize_server_url(s)
+                        .map(|n| urls_same_origin(&n, &norm))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(true);
+            if matches_srv {
+                Some((ed, mp.pqc_mldsa65_fingerprint.as_deref().unwrap_or("")))
+            } else {
+                None
+            }
+        });
+
         let pin_key = format!("pqc_pin:{}", storage::org_profile_hash(&norm));
-        if let Some(saved_pin) = self.personal_storage.get_setting(&pin_key) {
-            if let Some((ed_pub, ml_fp)) = saved_pin.split_once('|') {
-                self.enterprise.pin_server_pqc_keys(&norm, ed_pub, ml_fp);
+        if let Some((ed_pub, ml_fp)) = mdm_pin {
+            self.enterprise.pin_server_pqc_keys(&norm, ed_pub, ml_fp);
+        } else if self.enterprise.get_pinned_pqc_keys(&norm).is_none() {
+            if let Some(saved_pin) = self.personal_storage.get_setting(&pin_key) {
+                if let Some((ed_pub, ml_fp)) = saved_pin.split_once('|') {
+                    self.enterprise.pin_server_pqc_keys(&norm, ed_pub, ml_fp);
+                }
             }
         }
 
@@ -904,11 +1241,13 @@ impl EvoNetCore {
             Err(e) => return Err(CoreError::Enterprise(e)),
         };
 
-        // Persist newly learned TOFU PQC key pin to survive app restarts
-        if let Some((ed_pub, ml_fp)) = self.enterprise.get_pinned_pqc_keys(&norm) {
-            let _ = self
-                .personal_storage
-                .set_setting(&pin_key, &format!("{}|{}", ed_pub, ml_fp));
+        // Persist newly learned TOFU PQC key pin to survive app restarts (never clobbering MDM pin)
+        if mdm_pin.is_none() {
+            if let Some((ed_pub, ml_fp)) = self.enterprise.get_pinned_pqc_keys(&norm) {
+                let _ = self
+                    .personal_storage
+                    .set_setting(&pin_key, &format!("{}|{}", ed_pub, ml_fp));
+            }
         }
         self.record_enterprise_verified_now();
 
@@ -926,18 +1265,37 @@ impl EvoNetCore {
     pub async fn disconnect_enterprise(&self, wipe_cache: bool) -> Result<AppStateSummary, CoreError> {
         let srv = self.enterprise.server_url();
         let _ = self.enterprise.logout().await;
-        if let Ok(mut m) = self.mode.write() {
-            *m = AppMode::Personal;
+        if wipe_cache {
+            // Stop any managed llama-server that might hold corporate fine-tuned GGUF weights in RAM
+            let _ = self.sidecar.stop_llama_server();
+        }
+        if self
+            .mdm_policy
+            .as_ref()
+            .and_then(|m| m.allow_personal_mode)
+            != Some(false)
+        {
+            if let Ok(mut m) = self.mode.write() {
+                *m = AppMode::Personal;
+            }
         }
         self.set_active_tenant(None);
         if wipe_cache {
+            if let Ok(mut g) = self.enterprise_storage.write() {
+                *g = None;
+            }
+            let _ = self
+                .personal_storage
+                .delete_setting("enterprise_last_verified_epoch");
+            let ent_gguf_dir = self.data_root.join("models").join("enterprise_gguf");
+            if ent_gguf_dir.exists() {
+                let _ = std::fs::remove_dir_all(&ent_gguf_dir);
+            }
             if let Some(s) = srv {
-                if let Ok(mut g) = self.enterprise_storage.write() {
-                    *g = None;
-                }
                 let _ = ProfileStorage::remote_wipe_enterprise_profile(&self.data_root, &s);
             }
         }
+        self.reapply_mdm_pins();
         Ok(self.state_summary())
     }
 
@@ -945,9 +1303,16 @@ impl EvoNetCore {
         let srv = self.enterprise.server_url();
         // 1. Stop any running managed llama-server that might be serving corporate fine-tuned GGUF weights
         let _ = self.sidecar.stop_llama_server();
-        // 2. Switch back to Personal mode, clear Enterprise session, Keychain token & PQC KEM cache
-        if let Ok(mut m) = self.mode.write() {
-            *m = AppMode::Personal;
+        // 2. Switch back to Personal mode (unless MDM locks Personal mode), clear Enterprise session, Keychain token & PQC KEM cache
+        if self
+            .mdm_policy
+            .as_ref()
+            .and_then(|m| m.allow_personal_mode)
+            != Some(false)
+        {
+            if let Ok(mut m) = self.mode.write() {
+                *m = AppMode::Personal;
+            }
         }
         self.set_active_tenant(None);
         self.enterprise.clear_local_session();
@@ -963,12 +1328,21 @@ impl EvoNetCore {
         if ent_gguf_dir.exists() {
             let _ = std::fs::remove_dir_all(&ent_gguf_dir);
         }
-        // 4. Cryptographically erase Enterprise SQLite profile & DEK
+        // 4. Cryptographically erase ALL Enterprise SQLite profiles & DEKs under `profiles/enterprise/`!
         if let Some(s) = srv {
             let pin_key = format!("pqc_pin:{}", storage::org_profile_hash(&s));
             let _ = self.personal_storage.delete_setting(&pin_key);
-            ProfileStorage::remote_wipe_enterprise_profile(&self.data_root, &s)?;
+            let _ = ProfileStorage::remote_wipe_enterprise_profile(&self.data_root, &s);
         }
+        if let Ok(wiped_hashes) = ProfileStorage::remote_wipe_all_enterprise_profiles(&self.data_root) {
+            for h in wiped_hashes {
+                let _ = self
+                    .personal_storage
+                    .delete_setting(&format!("pqc_pin:{}", h));
+            }
+        }
+        // Re-anchor authoritative MDM pins & server URL for future login attempts
+        self.reapply_mdm_pins();
         Ok(())
     }
 
@@ -1009,6 +1383,8 @@ impl EvoNetCore {
             });
         }
 
+        self.enforce_enterprise_offline_ttl()?;
+
         match self
             .enterprise
             .submit_dpo_feedback(&sanitized_payload, &self.dlp)
@@ -1019,8 +1395,10 @@ impl EvoNetCore {
                 self.perform_remote_wipe()?;
                 Err(CoreError::Enterprise(EnterpriseError::RemoteWipeTriggered))
             }
+            // P0-11: PQC fail-closed (422) or permanent 4xx validation/policy errors MUST NOT be masked as offline queue!
+            Err(e @ EnterpriseError::Server(400..=499, _)) => Err(CoreError::Enterprise(e)),
             Err(_) => {
-                // Offline resilience: queue sanitized DPO record in Enterprise SQLite outbox
+                // Offline resilience (network/5xx): queue sanitized DPO record in Enterprise SQLite outbox
                 if let Ok(g) = self.enterprise_storage.read() {
                     if let Some(ref store) = *g {
                         store.enqueue_dpo_feedback(&sanitized_payload)?;
@@ -1039,38 +1417,225 @@ impl EvoNetCore {
     }
 
     pub async fn flush_dpo_outbox(&self) -> usize {
+        self.flush_dpo_outbox_detailed().await.flushed
+    }
+
+    pub async fn flush_dpo_outbox_detailed(&self) -> DpoFlushResult {
+        const MAX_DPO_ATTEMPTS: u32 = 5;
         let items = match self.enterprise_storage.read() {
             Ok(g) => g
                 .as_ref()
-                .and_then(|s| s.list_pending_dpo_outbox().ok())
+                .and_then(|s| s.list_pending_dpo_outbox_with_attempts().ok())
                 .unwrap_or_default(),
             Err(_) => Vec::new(),
         };
         let mut flushed = 0usize;
-        for (id, payload) in items {
-            if self
-                .enterprise
-                .submit_dpo_feedback(&payload, &self.dlp)
-                .await
-                .is_ok()
-            {
+        let mut last_error: Option<String> = None;
+        for (id, payload, attempts) in items {
+            if attempts >= MAX_DPO_ATTEMPTS {
+                // Drop exhausted poison-pill item so newer DPO items aren't starved
                 if let Ok(g) = self.enterprise_storage.read() {
                     if let Some(ref store) = *g {
                         let _ = store.remove_dpo_outbox_item(&id);
-                        flushed += 1;
                     }
                 }
-            } else {
-                break;
+                continue;
+            }
+            match self
+                .enterprise
+                .submit_dpo_feedback(&payload, &self.dlp)
+                .await
+            {
+                Ok(_) => {
+                    if let Ok(g) = self.enterprise_storage.read() {
+                        if let Some(ref store) = *g {
+                            let _ = store.remove_dpo_outbox_item(&id);
+                            flushed += 1;
+                        }
+                    }
+                }
+                Err(EnterpriseError::RemoteWipeTriggered) => {
+                    let _ = self.perform_remote_wipe();
+                    last_error = Some(EnterpriseError::RemoteWipeTriggered.to_string());
+                    break;
+                }
+                Err(EnterpriseError::Server(400 | 422, msg)) => {
+                    // Permanent validation / policy / PQC rejection -> drop poison-pill and continue flushing!
+                    last_error = Some(msg);
+                    if let Ok(g) = self.enterprise_storage.read() {
+                        if let Some(ref store) = *g {
+                            let _ = store.remove_dpo_outbox_item(&id);
+                        }
+                    }
+                    continue;
+                }
+                Err(EnterpriseError::Auth(401, msg)) => {
+                    // Session expired -> wait for re-auth
+                    last_error = Some(format!("Phiên xác thực hết hạn (401): {}", msg));
+                    break;
+                }
+                Err(err) => {
+                    // Transient network / 5xx error -> increment attempts, record last_error, drop if exhausted, pause flush
+                    let err_msg = err.to_string();
+                    last_error = Some(err_msg.clone());
+                    if let Ok(g) = self.enterprise_storage.read() {
+                        if let Some(ref store) = *g {
+                            if let Ok(next_attempts) =
+                                store.increment_dpo_outbox_attempts_with_error(&id, Some(&err_msg))
+                            {
+                                if next_attempts >= MAX_DPO_ATTEMPTS {
+                                    let _ = store.remove_dpo_outbox_item(&id);
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
             }
         }
-        flushed
+        let remaining = self
+            .enterprise_storage
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.count_pending_dpo_outbox()))
+            .unwrap_or(0);
+        DpoFlushResult {
+            flushed,
+            remaining,
+            error: last_error,
+        }
+    }
+
+    pub fn dpo_outbox_status(&self) -> DpoOutboxStatus {
+        match self.enterprise_storage.read() {
+            Ok(g) => {
+                if let Some(ref store) = *g {
+                    let items = store.list_dpo_outbox_summaries().unwrap_or_default();
+                    let pending_count = store.count_pending_dpo_outbox();
+                    DpoOutboxStatus {
+                        pending_count,
+                        items,
+                    }
+                } else {
+                    DpoOutboxStatus {
+                        pending_count: 0,
+                        items: Vec::new(),
+                    }
+                }
+            }
+            Err(_) => DpoOutboxStatus {
+                pending_count: 0,
+                items: Vec::new(),
+            },
+        }
+    }
+
+    pub async fn retry_dpo_outbox(&self) -> Result<DpoFlushResult, CoreError> {
+        if self.current_mode() == AppMode::Enterprise {
+            self.enforce_enterprise_offline_ttl()?;
+        }
+        Ok(self.flush_dpo_outbox_detailed().await)
+    }
+
+    fn mdm_pqc_pin_for_server(&self, norm_srv: Option<&str>) -> Option<(String, String)> {
+        let mp = self.mdm_policy.as_ref()?;
+        let ed = mp.pqc_ed25519_pub_hex.as_ref()?.clone();
+        let ml = mp.pqc_mldsa65_fingerprint.clone().unwrap_or_default();
+        if let (Some(target), Some(mdm_srv)) = (norm_srv, mp.server_url.as_deref()) {
+            let matches = enterprise::normalize_server_url(mdm_srv)
+                .map(|n| urls_same_origin(&n, target))
+                .unwrap_or(false);
+            if !matches {
+                return None;
+            }
+        }
+        Some((ed, ml))
+    }
+
+    /// Inspect current PQC Key Pin status (`"mdm" | "tofu" | "none"`), fingerprints, and whether user reset is permitted.
+    pub fn pqc_pin_status(&self) -> PqcPinStatus {
+        let raw_server = self
+            .enterprise
+            .server_url()
+            .or_else(|| self.mdm_policy.as_ref().and_then(|m| m.server_url.clone()))
+            .or_else(|| self.personal_storage.get_setting("last_enterprise_server"));
+        let norm_server = raw_server
+            .as_deref()
+            .map(|s| enterprise::normalize_server_url(s).unwrap_or_else(|_| s.to_string()));
+
+        if let Some((ed, ml)) = self.mdm_pqc_pin_for_server(norm_server.as_deref()) {
+            return PqcPinStatus {
+                server_url: norm_server,
+                pinned: true,
+                source: "mdm".to_string(),
+                mdm_locked: true,
+                ed25519_fingerprint: (!ed.is_empty()).then_some(ed),
+                mldsa65_fingerprint: (!ml.is_empty()).then_some(ml),
+                can_reset: false,
+            };
+        }
+
+        if let Some(ref srv) = norm_server {
+            let mem_pin = self.enterprise.get_pinned_pqc_keys(srv);
+            let persisted_pin = self
+                .personal_storage
+                .get_setting(&format!("pqc_pin:{}", storage::org_profile_hash(srv)))
+                .and_then(|raw| {
+                    raw.split_once('|')
+                        .map(|(e, m)| (e.to_string(), m.to_string()))
+                });
+            if let Some((ed, ml)) = mem_pin.or(persisted_pin) {
+                return PqcPinStatus {
+                    server_url: Some(srv.clone()),
+                    pinned: true,
+                    source: "tofu".to_string(),
+                    mdm_locked: false,
+                    ed25519_fingerprint: (!ed.is_empty()).then_some(ed),
+                    mldsa65_fingerprint: (!ml.is_empty()).then_some(ml),
+                    can_reset: true,
+                };
+            }
+        }
+
+        PqcPinStatus {
+            server_url: norm_server,
+            pinned: false,
+            source: "none".to_string(),
+            mdm_locked: false,
+            ed25519_fingerprint: None,
+            mldsa65_fingerprint: None,
+            can_reset: false,
+        }
+    }
+
+    /// Explicitly reset a locally learned TOFU PQC key pin (e.g. after planned Studio key rotation).
+    /// FAIL-CLOSED: refuses to reset or override an IT MDM-locked pin!
+    pub fn reset_pqc_pin(&self) -> Result<PqcPinStatus, CoreError> {
+        let status = self.pqc_pin_status();
+        if status.mdm_locked
+            || self
+                .mdm_policy
+                .as_ref()
+                .and_then(|m| m.pqc_ed25519_pub_hex.as_ref())
+                .is_some()
+        {
+            return Err(CoreError::Message(
+                "Chính sách MDM Doanh nghiệp đang khóa PQC Pin — từ chối đặt lại khóa ghim của Quản trị viên IT."
+                    .to_string(),
+            ));
+        }
+        if let Some(ref srv) = status.server_url {
+            self.personal_storage.clear_tofu_pqc_pin(srv)?;
+            self.enterprise.clear_pqc_pin_and_cache(srv);
+        }
+        Ok(self.pqc_pin_status())
     }
 
     // ------------------------------------------------------------------
     // P0: Air-Gapped Corporate GGUF & ONNX Embedding Sync from Studio
     // ------------------------------------------------------------------
     pub async fn list_studio_artifacts(&self) -> Result<StudioArtifactsPayload, CoreError> {
+        self.enforce_enterprise_offline_ttl()?;
         match self.enterprise.fetch_studio_artifacts().await {
             Ok(p) => Ok(p),
             Err(EnterpriseError::RemoteWipeTriggered) => {
@@ -1128,8 +1693,14 @@ impl EvoNetCore {
         }
 
         // Activate this preset in LocalEmbedder immediately
+        let ollama_url = self.runtime_cfg.read().expect("cfg").ollama_url.clone();
         if let Ok(mut emb) = self.embedder.write() {
-            emb.set_preset(&bundle.id);
+            *emb = Arc::new(LocalEmbedder::with_data_root(
+                self.data_root.clone(),
+                self.data_root.join("models"),
+                &bundle.id,
+                ollama_url,
+            ));
         }
         let _ = self.personal_storage.set_setting("embedding_preset", &bundle.id);
 
@@ -1230,10 +1801,15 @@ impl EvoNetCore {
 
     pub async fn download_onnx_preset(&self, preset_id: &str) -> Result<EmbeddingBundleStatus, CoreError> {
         let ollama_url = self.runtime_cfg.read().expect("cfg").ollama_url.clone();
-        let emb = LocalEmbedder::new(self.data_root.join("models"), preset_id, ollama_url);
+        let emb = Arc::new(LocalEmbedder::with_data_root(
+            self.data_root.clone(),
+            self.data_root.join("models"),
+            preset_id,
+            ollama_url,
+        ));
         let status = emb.download_preset_bundle(None).await?;
         if let Ok(mut g) = self.embedder.write() {
-            g.set_preset(preset_id);
+            *g = emb;
         }
         let _ = self.personal_storage.set_setting("embedding_preset", preset_id);
         Ok(status)
@@ -1276,6 +1852,7 @@ impl EvoNetCore {
         file_path: Option<&Path>,
         contract_type: &str,
     ) -> Result<LegalReviewResult, CoreError> {
+        self.enforce_enterprise_offline_ttl()?;
         let (content, ocr_used, ocr_engine) = if let Some(fp) = file_path {
             let (_name, txt, used, eng) = self.read_solution_file_text(fp).await?;
             (txt, used, eng)
@@ -1387,6 +1964,7 @@ impl EvoNetCore {
         file_path: Option<&Path>,
         preset: &str,
     ) -> Result<ExtractedRecord, CoreError> {
+        self.enforce_enterprise_offline_ttl()?;
         let (source_name, content, ocr_used, ocr_engine) = if let Some(fp) = file_path {
             self.read_solution_file_text(fp).await?
         } else {
@@ -1858,24 +2436,42 @@ impl EvoNetCore {
     }
 
     pub fn set_office_bridge_running(&self, running: bool, port: u16) {
+        self.set_office_bridge_runtime(running, port, false, None);
+    }
+
+    pub fn set_office_bridge_runtime(
+        &self,
+        running: bool,
+        port: u16,
+        tls_enabled: bool,
+        tls_cert_path: Option<String>,
+    ) {
         if let Ok(mut g) = self.office_bridge_state.write() {
-            *g = (running, port);
+            *g = OfficeBridgeRuntimeState {
+                running,
+                port,
+                tls_enabled,
+                tls_cert_path,
+            };
         }
     }
 
     pub fn office_bridge_status(&self) -> OfficeBridgeStatus {
-        let (running, port) = self
+        let st = self
             .office_bridge_state
             .read()
-            .map(|g| *g)
-            .unwrap_or((false, office_bridge::DEFAULT_OFFICE_BRIDGE_PORT));
-        let bind_url = format!("http://127.0.0.1:{}", port);
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let scheme = if st.tls_enabled { "https" } else { "http" };
+        let bind_url = format!("{}://127.0.0.1:{}", scheme, st.port);
         OfficeBridgeStatus {
-            running,
+            running: st.running,
             taskpane_url: format!("{}/addin/taskpane.html", bind_url),
             manifest_url: format!("{}/addin/manifest.xml", bind_url),
             bind_url,
             token: self.office_bridge_token(),
+            tls_enabled: st.tls_enabled,
+            tls_cert_path: st.tls_cert_path,
             supported_apps: vec![
                 "Microsoft Word (Office.js Add-in)".to_string(),
                 "Microsoft Outlook (Office.js Add-in + DLP NĐ13)".to_string(),
@@ -2031,16 +2627,178 @@ mod tests {
         assert_eq!(pinned.0, pin_ed);
         assert_eq!(pinned.1, pin_ml);
 
-        // 2. MDM allow_personal_mode = false blocks switching into Personal mode
+        // 2. MDM allow_personal_mode = false boots directly into Enterprise & exposes allow_personal_mode=false!
+        assert_eq!(core.current_mode(), AppMode::Enterprise);
+        assert!(!core.state_summary().allow_personal_mode);
         let sw_err = core.switch_mode(AppMode::Personal);
         assert!(sw_err.is_err());
         assert_eq!(core.enterprise_max_offline_secs(), 4 * 3600);
 
-        // 3. Stale enterprise_last_verified_epoch (> max_offline_secs) triggers offline expiration
+        // 2B. MDM server_url rejects connecting to a different origin!
+        assert!(core.enforce_mdm_server_origin("https://evil.attacker.example").is_err());
+        assert!(core.enforce_mdm_server_origin("https://studio.corp.vn").is_ok());
+
+        // 3. Offline TTL is fail-closed (`true`) when epoch is missing or corrupted!
+        assert!(
+            core.is_enterprise_offline_expired(),
+            "Missing enterprise_last_verified_epoch MUST fail closed (expired=true)"
+        );
+        core.personal_storage
+            .set_setting("enterprise_last_verified_epoch", "not_a_number")
+            .unwrap();
+        assert!(
+            core.is_enterprise_offline_expired(),
+            "Corrupted enterprise_last_verified_epoch MUST fail closed (expired=true)"
+        );
+
+        // Fresh valid timestamp within TTL -> NOT expired
+        let fresh_ts = chrono::Utc::now().timestamp();
+        core.personal_storage
+            .set_setting("enterprise_last_verified_epoch", &fresh_ts.to_string())
+            .unwrap();
+        assert!(!core.is_enterprise_offline_expired());
+
+        // 4. Stale enterprise_last_verified_epoch (> max_offline_secs) triggers offline expiration
         let stale_ts = chrono::Utc::now().timestamp() - (6 * 3600);
         core.personal_storage
             .set_setting("enterprise_last_verified_epoch", &stale_ts.to_string())
             .unwrap();
         assert!(core.is_enterprise_offline_expired());
+
+        // 5. perform_remote_wipe wipes ALL directories under profiles/enterprise/!
+        let extra_org_dir = core.data_root().join("profiles").join("enterprise").join("deadbeef12345678");
+        std::fs::create_dir_all(&extra_org_dir).unwrap();
+        std::fs::write(extra_org_dir.join("evonet.db"), b"LEGACY_CORP_DATA").unwrap();
+        core.perform_remote_wipe().unwrap();
+        assert!(!extra_org_dir.exists(), "All enterprise profile dirs must be wiped");
+        // MDM pin & Enterprise lock must still remain enforced after wipe!
+        assert_eq!(core.current_mode(), AppMode::Enterprise);
+        assert_eq!(
+            core.enterprise.get_pinned_pqc_keys("https://studio.corp.vn"),
+            Some((pin_ed, pin_ml))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wave4_pqc_pin_mdm_lock_vs_tofu_reset_dpo_outbox_and_stream_cancel() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. MDM-locked PQC Pin MUST reject reset_pqc_pin (fail-closed) & expose mdm_enforced=true
+        let mdm_pol = MdmPolicy {
+            server_url: Some("https://studio.corp.vn".to_string()),
+            pqc_ed25519_pub_hex: Some("11".repeat(32)),
+            pqc_mldsa65_fingerprint: Some("22".repeat(8)),
+            allow_personal_mode: Some(false),
+            ..Default::default()
+        };
+        let mdm_core =
+            EvoNetCore::new_with_mdm_policy(Some(tmp.path().join("mdm_core")), Some(mdm_pol)).unwrap();
+        assert!(mdm_core.state_summary().mdm_enforced);
+        let mdm_pin = mdm_core.pqc_pin_status();
+        assert!(mdm_pin.pinned);
+        assert_eq!(mdm_pin.source, "mdm");
+        assert!(mdm_pin.mdm_locked);
+        assert!(!mdm_pin.can_reset);
+        assert_eq!(mdm_pin.ed25519_fingerprint.as_deref(), Some("11".repeat(32).as_str()));
+        assert_eq!(mdm_pin.mldsa65_fingerprint.as_deref(), Some("22".repeat(8).as_str()));
+        let reset_err = mdm_core.reset_pqc_pin().unwrap_err();
+        assert!(reset_err.to_string().contains("MDM"));
+        // Pin MUST remain intact after rejected reset
+        assert_eq!(
+            mdm_core.enterprise.get_pinned_pqc_keys("https://studio.corp.vn"),
+            Some(("11".repeat(32), "22".repeat(8)))
+        );
+
+        // 2. TOFU PQC Pin inspection & explicit reset clears BOTH in-memory and SQLite persisted pin!
+        let tofu_core =
+            EvoNetCore::new_with_mdm_policy(Some(tmp.path().join("tofu_core")), None).unwrap();
+        assert!(!tofu_core.state_summary().mdm_enforced);
+        let srv = "https://tofu.corp.vn";
+        tofu_core.enterprise.set_server_url(srv).unwrap();
+        tofu_core.enterprise.pin_server_pqc_keys(srv, &"aa".repeat(32), &"bb".repeat(8));
+        let pin_key = format!("pqc_pin:{}", storage::org_profile_hash(srv));
+        tofu_core
+            .personal_storage
+            .set_setting(&pin_key, &format!("{}|{}", "aa".repeat(32), "bb".repeat(8)))
+            .unwrap();
+
+        let tofu_st = tofu_core.pqc_pin_status();
+        assert!(tofu_st.pinned);
+        assert_eq!(tofu_st.source, "tofu");
+        assert!(!tofu_st.mdm_locked);
+        assert!(tofu_st.can_reset);
+
+        let after_reset = tofu_core.reset_pqc_pin().unwrap();
+        assert!(!after_reset.pinned);
+        assert_eq!(after_reset.source, "none");
+        assert!(!after_reset.can_reset);
+        assert!(tofu_core.enterprise.get_pinned_pqc_keys(srv).is_none());
+        assert!(tofu_core.personal_storage.get_setting(&pin_key).is_none());
+
+        // 3. DPO Outbox status viewer + retry records error when offline
+        let ent_store = ProfileStorage::open_enterprise(tofu_core.data_root(), srv).unwrap();
+        ent_store
+            .enqueue_dpo_feedback(&DpoFeedbackPayload {
+                prompt: "Hỏi chính sách nghỉ phép".to_string(),
+                response: "Trả lời cũ".to_string(),
+                rating: "down".to_string(),
+                corrected_answer: Some("Trả lời chuẩn 12 ngày/năm".to_string()),
+                model: "micro-core-edge".to_string(),
+                tenant_id: Some("hr".to_string()),
+                source: "desktop_chat".to_string(),
+            })
+            .unwrap();
+        *tofu_core.enterprise_storage.write().unwrap() = Some(ent_store);
+        let outbox = tofu_core.dpo_outbox_status();
+        assert_eq!(outbox.pending_count, 1);
+        assert_eq!(outbox.items.len(), 1);
+        assert_eq!(outbox.items[0].rating, "down");
+        assert_eq!(outbox.items[0].model, "micro-core-edge");
+        assert_eq!(outbox.items[0].attempts, 0);
+
+        let flush_res = tofu_core.retry_dpo_outbox().await.unwrap();
+        assert_eq!(flush_res.flushed, 0);
+        assert_eq!(flush_res.remaining, 1);
+        assert!(flush_res.error.is_some());
+        let outbox_after = tofu_core.dpo_outbox_status();
+        assert_eq!(outbox_after.items[0].attempts, 1);
+        assert!(outbox_after.items[0].last_error.is_some());
+
+        // 4. Chat stream cancel token lifecycle + cooperative cancellation
+        let flag = tofu_core.register_stream_cancel("stream-test-1");
+        assert!(!flag.load(Ordering::SeqCst));
+        assert!(tofu_core.cancel_chat_stream("stream-test-1"));
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(!tofu_core.cancel_chat_stream("stream-nonexistent"));
+        tofu_core.clear_stream_cancel("stream-test-1");
+        assert!(!tofu_core.cancel_chat_stream("stream-test-1"));
+
+        // Verify pre-cancelled send_chat_stream_with_cancel stops immediately without calling Ollama
+        let sess = tofu_core.create_session("Cancel Test", "qwen2.5:7b").unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let pre_cancelled = Arc::new(AtomicBool::new(true));
+        let cancelled_msg = tofu_core
+            .send_chat_stream_with_cancel(
+                ChatStreamRequest {
+                    session_id: &sess.id,
+                    user_message: "Xin chào",
+                    runtime: "ollama",
+                    model: "qwen2.5:7b",
+                    enable_rag: false,
+                    use_mcp_tools: false,
+                },
+                tx,
+                Some(pre_cancelled),
+            )
+            .await
+            .expect("Pre-cancelled stream should exit cleanly without error");
+        assert!(cancelled_msg.content.is_empty());
+        let mut saw_done = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, ChatStreamEvent::Done { .. }) {
+                saw_done = true;
+            }
+        }
+        assert!(saw_done, "Cancelled stream must emit Done event");
     }
 }

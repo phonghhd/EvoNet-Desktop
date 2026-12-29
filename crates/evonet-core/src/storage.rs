@@ -10,8 +10,8 @@
 use crate::embeddings::{bytes_to_vec, cosine_similarity, vec_to_bytes};
 use crate::pqc::LocalVaultCipher;
 use crate::types::{
-    AppMode, ChatMessage, ChatSession, Citation, DpoFeedbackPayload, LocalDocument, PromptItem,
-    RagSearchHit,
+    AppMode, ChatMessage, ChatSession, Citation, DpoFeedbackPayload, DpoOutboxItemSummary,
+    LocalDocument, PromptItem, RagSearchHit,
 };
 use crate::vn_text::{fold_vietnamese_accents, TextChunk};
 use chrono::Utc;
@@ -170,7 +170,8 @@ impl ProfileStorage {
                 id TEXT PRIMARY KEY,
                 payload_json TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT
             );
 
             CREATE TABLE IF NOT EXISTS kv_settings (
@@ -179,17 +180,15 @@ impl ProfileStorage {
             );
             "#,
         )?;
+        // Forward-compatible migration for existing databases created prior to `last_error`
+        let _ = conn.execute("ALTER TABLE dpo_outbox ADD COLUMN last_error TEXT", []);
         Ok(())
     }
 
-    /// Securely wipe ALL local Enterprise cache/database files AND cryptographically destroy the AES-256-GCM DEK
-    /// for an organization without touching Personal profile.
-    pub fn remote_wipe_enterprise_profile(data_root: &Path, server_url: &str) -> Result<bool, StorageError> {
-        let hash = org_profile_hash(server_url);
-        let dir = data_root.join("profiles").join("enterprise").join(&hash);
-        let profile_id = format!("enterprise:{}", hash);
+    fn wipe_enterprise_dir(dir: &Path, org_hash: &str) -> Result<bool, StorageError> {
+        let profile_id = format!("enterprise:{}", org_hash);
         // Instant cryptographic erasure: destroy AES-256-GCM key in OS Keychain & overwrite keyfile
-        LocalVaultCipher::destroy_key(&dir, &profile_id);
+        LocalVaultCipher::destroy_key(dir, &profile_id);
         if dir.exists() {
             // Overwrite DB file bytes before unlinking for defense-in-depth
             for fname in ["evonet.db", "evonet.db-wal", "evonet.db-shm"] {
@@ -202,10 +201,38 @@ impl ProfileStorage {
                     let _ = fs::remove_file(&p);
                 }
             }
-            fs::remove_dir_all(&dir)?;
+            fs::remove_dir_all(dir)?;
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Securely wipe ALL local Enterprise cache/database files AND cryptographically destroy the AES-256-GCM DEK
+    /// for an organization without touching Personal profile.
+    pub fn remote_wipe_enterprise_profile(data_root: &Path, server_url: &str) -> Result<bool, StorageError> {
+        let hash = org_profile_hash(server_url);
+        let dir = data_root.join("profiles").join("enterprise").join(&hash);
+        Self::wipe_enterprise_dir(&dir, &hash)
+    }
+
+    /// Wipe ALL Enterprise profile directories under `<data_root>/profiles/enterprise/` (including DEKs),
+    /// returning all wiped org hashes so associated PQC pins can also be purged.
+    pub fn remote_wipe_all_enterprise_profiles(data_root: &Path) -> Result<Vec<String>, StorageError> {
+        let ent_root = data_root.join("profiles").join("enterprise");
+        let mut wiped_hashes = Vec::new();
+        if ent_root.is_dir() {
+            if let Ok(entries) = fs::read_dir(&ent_root) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if let Some(hash) = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) {
+                        let _ = Self::wipe_enterprise_dir(&p, &hash);
+                        wiped_hashes.push(hash);
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&ent_root);
+        }
+        Ok(wiped_hashes)
     }
 
     pub fn data_root(&self) -> &Path {
@@ -701,7 +728,7 @@ impl ProfileStorage {
     }
 
     // ------------------------------------------------------------------
-    // Personal Prompt Library
+    // Personal Prompt Library (AES-256-GCM encrypted at rest)
     // ------------------------------------------------------------------
     pub fn upsert_personal_prompt(&self, item: &PromptItem) -> Result<PromptItem, StorageError> {
         let conn = self.connect()?;
@@ -712,11 +739,19 @@ impl ProfileStorage {
         };
         let now = Utc::now().to_rfc3339();
         let tags_json = serde_json::to_string(&item.tags)?;
+        let enc_title = self
+            .vault
+            .encrypt_text(&item.title, &format!("personal_prompts:{}:title", id))
+            .map_err(|e| StorageError::Custom(e.to_string()))?;
+        let enc_content = self
+            .vault
+            .encrypt_text(&item.content, &format!("personal_prompts:{}:content", id))
+            .map_err(|e| StorageError::Custom(e.to_string()))?;
         conn.execute(
             "INSERT INTO personal_prompts (id, title, department, content, tags_json, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET title=excluded.title, department=excluded.department, content=excluded.content, tags_json=excluded.tags_json, updated_at=excluded.updated_at",
-            params![id, item.title, item.department, item.content, tags_json, now],
+            params![id, enc_title, item.department, enc_content, tags_json, now],
         )?;
         Ok(PromptItem {
             id,
@@ -731,12 +766,21 @@ impl ProfileStorage {
             "SELECT id, title, department, content, tags_json FROM personal_prompts ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map([], |r| {
+            let id: String = r.get(0)?;
+            let raw_title: String = r.get(1)?;
+            let raw_content: String = r.get(3)?;
             let tags_s: String = r.get(4)?;
+            let title = self
+                .vault
+                .decrypt_text(&raw_title, &format!("personal_prompts:{}:title", id));
+            let content = self
+                .vault
+                .decrypt_text(&raw_content, &format!("personal_prompts:{}:content", id));
             Ok(PromptItem {
-                id: r.get(0)?,
-                title: r.get(1)?,
+                id,
+                title,
                 department: r.get(2)?,
-                content: r.get(3)?,
+                content,
                 tags: serde_json::from_str(&tags_s).unwrap_or_default(),
                 source: "personal".to_string(),
             })
@@ -768,20 +812,96 @@ impl ProfileStorage {
     }
 
     pub fn list_pending_dpo_outbox(&self) -> Result<Vec<(String, DpoFeedbackPayload)>, StorageError> {
+        Ok(self
+            .list_pending_dpo_outbox_with_attempts()?
+            .into_iter()
+            .map(|(id, payload, _)| (id, payload))
+            .collect())
+    }
+
+    pub fn list_pending_dpo_outbox_with_attempts(
+        &self,
+    ) -> Result<Vec<(String, DpoFeedbackPayload, u32)>, StorageError> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT id, payload_json FROM dpo_outbox ORDER BY created_at ASC LIMIT 50",
+            "SELECT id, payload_json, attempts FROM dpo_outbox ORDER BY created_at ASC LIMIT 50",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?.max(0) as u32,
+            ))
+        })?;
         let mut out = Vec::new();
         for item in rows {
-            let (id, raw) = item?;
+            let (id, raw, attempts) = item?;
             let dec = self.vault.decrypt_text(&raw, &format!("dpo_outbox:{}", id));
             if let Ok(payload) = serde_json::from_str::<DpoFeedbackPayload>(&dec) {
-                out.push((id, payload));
+                out.push((id, payload, attempts));
+            } else {
+                // Corrupt/undecryptable poison-pill row: clean it up so it never blocks outbox
+                let _ = conn.execute("DELETE FROM dpo_outbox WHERE id = ?1", params![id]);
             }
         }
         Ok(out)
+    }
+
+    pub fn list_dpo_outbox_summaries(&self) -> Result<Vec<DpoOutboxItemSummary>, StorageError> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT rowid, id, payload_json, created_at, attempts, last_error FROM dpo_outbox ORDER BY created_at ASC LIMIT 50",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (row_id, id, raw, created_at, attempts, last_error) = item?;
+            let dec = self.vault.decrypt_text(&raw, &format!("dpo_outbox:{}", id));
+            if let Ok(payload) = serde_json::from_str::<DpoFeedbackPayload>(&dec) {
+                out.push(DpoOutboxItemSummary {
+                    id: row_id,
+                    created_at,
+                    rating: payload.rating,
+                    model: payload.model,
+                    attempts,
+                    last_error,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn increment_dpo_outbox_attempts(&self, id: &str) -> Result<u32, StorageError> {
+        self.increment_dpo_outbox_attempts_with_error(id, None)
+    }
+
+    pub fn increment_dpo_outbox_attempts_with_error(
+        &self,
+        id: &str,
+        last_error: Option<&str>,
+    ) -> Result<u32, StorageError> {
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE dpo_outbox SET attempts = attempts + 1, last_error = COALESCE(?2, last_error) WHERE id = ?1",
+            params![id, last_error],
+        )?;
+        let next: i64 = conn
+            .query_row(
+                "SELECT attempts FROM dpo_outbox WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok(next.max(0) as u32)
     }
 
     pub fn count_pending_dpo_outbox(&self) -> usize {
@@ -800,19 +920,33 @@ impl ProfileStorage {
     }
 
     // ------------------------------------------------------------------
-    // Key-Value Settings
+    // Key-Value Settings (fail-closed encryption for security-critical keys)
     // ------------------------------------------------------------------
+    fn is_security_critical_setting(key: &str) -> bool {
+        key == "office_bridge_token"
+            || key == "enterprise_last_verified_epoch"
+            || key.starts_with("pqc_pin:")
+            || key.contains("token")
+            || key.contains("secret")
+    }
+
     pub fn get_setting(&self, key: &str) -> Option<String> {
         let conn = self.connect().ok()?;
         let raw: String = conn
             .query_row("SELECT value FROM kv_settings WHERE key = ?1", params![key], |r| r.get(0))
             .ok()?;
-        Some(self.vault.decrypt_text(&raw, &format!("kv_settings:{}", key)))
+        let aad = format!("kv_settings:{}", key);
+        if Self::is_security_critical_setting(key) {
+            // P0-1: Fail closed — reject stripped `enc:v1:` prefix or tampered ciphertext!
+            self.vault.decrypt_text_strict(&raw, &aad).ok()
+        } else {
+            Some(self.vault.decrypt_text(&raw, &aad))
+        }
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), StorageError> {
         let conn = self.connect()?;
-        let stored = if key == "office_bridge_token" || key.starts_with("pqc_pin:") || key.contains("token") || key.contains("secret") {
+        let stored = if Self::is_security_critical_setting(key) {
             self.vault
                 .encrypt_text(value, &format!("kv_settings:{}", key))
                 .map_err(|e| StorageError::Custom(e.to_string()))?
@@ -830,6 +964,11 @@ impl ProfileStorage {
         let conn = self.connect()?;
         conn.execute("DELETE FROM kv_settings WHERE key = ?1", params![key])?;
         Ok(())
+    }
+
+    pub fn clear_tofu_pqc_pin(&self, server_url: &str) -> Result<(), StorageError> {
+        let pin_key = format!("pqc_pin:{}", org_profile_hash(server_url));
+        self.delete_setting(&pin_key)
     }
 }
 
@@ -952,5 +1091,81 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert!(hits[0].bm25_rank.is_some());
         assert!(hits[0].text.contains(doc_marker));
+    }
+
+    #[test]
+    fn test_p0_1_sensitive_kv_strict_decrypt_and_encrypted_personal_prompts() {
+        let tmp = TempDir::new().unwrap();
+        let store = ProfileStorage::open_personal(tmp.path()).unwrap();
+
+        // 1. Personal prompts (title & content) MUST be AES-256-GCM encrypted at rest
+        let saved = store
+            .upsert_personal_prompt(&PromptItem {
+                id: String::new(),
+                title: "PROMPT_TITLE_BI_MAT_999".to_string(),
+                department: "Pháp chế".to_string(),
+                content: "PROMPT_CONTENT_BI_MAT_ND13_888".to_string(),
+                tags: vec!["nd13".to_string()],
+                source: "personal".to_string(),
+            })
+            .unwrap();
+        let list = store.list_personal_prompts().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, saved.id);
+        assert_eq!(list[0].title, "PROMPT_TITLE_BI_MAT_999");
+        assert_eq!(list[0].content, "PROMPT_CONTENT_BI_MAT_ND13_888");
+
+        // 2. enterprise_last_verified_epoch, pqc_pin:*, office_bridge_token encrypted & strictly verified
+        store
+            .set_setting("enterprise_last_verified_epoch", "1770000000")
+            .unwrap();
+        store
+            .set_setting("pqc_pin:org123", "aa|bb")
+            .unwrap();
+        assert_eq!(
+            store.get_setting("enterprise_last_verified_epoch").as_deref(),
+            Some("1770000000")
+        );
+        assert_eq!(store.get_setting("pqc_pin:org123").as_deref(), Some("aa|bb"));
+
+        let conn = Connection::open(store.db_path()).unwrap();
+        let raw_epoch: String = conn
+            .query_row(
+                "SELECT value FROM kv_settings WHERE key = 'enterprise_last_verified_epoch'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(LocalVaultCipher::is_encrypted(&raw_epoch));
+        let raw_prompt_title: String = conn
+            .query_row("SELECT title FROM personal_prompts LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let raw_prompt_content: String = conn
+            .query_row("SELECT content FROM personal_prompts LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(LocalVaultCipher::is_encrypted(&raw_prompt_title));
+        assert!(LocalVaultCipher::is_encrypted(&raw_prompt_content));
+
+        // 3. Stripping `enc:v1:` from sensitive keys in SQLite MUST fail closed (`None`)
+        conn.execute(
+            "UPDATE kv_settings SET value = '9999999999' WHERE key = 'enterprise_last_verified_epoch'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE kv_settings SET value = 'evil_ed|evil_ml' WHERE key = 'pqc_pin:org123'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(
+            store.get_setting("enterprise_last_verified_epoch").is_none(),
+            "Stripped enc:v1: on enterprise_last_verified_epoch must fail closed"
+        );
+        assert!(
+            store.get_setting("pqc_pin:org123").is_none(),
+            "Stripped enc:v1: on pqc_pin:* must fail closed"
+        );
     }
 }

@@ -1,13 +1,15 @@
 {
-  "schema": "evonet-desktop-mdm-v1",
-  "description": "Mẫu cấu hình triển khai hàng loạt (Windows GPO / Intune / macOS Jamf) cho Doanh nghiệp. Đặt tại C:\\ProgramData\\EvoNetDesktop\\policy.json (Windows) hoặc /Library/Application Support/EvoNetDesktop/policy.json (macOS).",
-  "enterprise_server_url": "https://ai.congty.vn",
-  "lock_server_url": true,
-  "default_mode": "enterprise",
-  "allow_personal_offline_mode": true,
-  "enforce_client_side_dlp_decree_13": true,
-  "remote_wipe_on_account_lock": true,
-  "default_global_shortcut": "Alt+Space",
-  "auto_update_endpoint": "https://ai.congty.vn/api/desktop/updates/latest.json",
-  "deep_link_onboarding_example": "evonet://connect?server=https://ai.congty.vn"
+  "_comment": "Mẫu chính sách MDM triển khai hàng loạt (Windows GPO / Intune, macOS Jamf, Linux Ansible) cho EvoNet Desktop. Thay pqc_ed25519_pub_hex và pqc_mldsa65_fingerprint bằng khóa công khai PQC của EvoNet-Studio nội bộ (từ /api/desktop/pqc-kem-key) để loại bỏ hoàn toàn cửa sổ TOFU.",
+  "_deploy_paths": {
+    "windows": "C:\\ProgramData\\EvoNet\\policy.json",
+    "macos": "/Library/Application Support/EvoNet/policy.json",
+    "linux": "/etc/evonet/policy.json"
+  },
+  "server_url": "https://ai.congty.vn",
+  "pqc_ed25519_pub_hex": null,
+  "pqc_mldsa65_fingerprint": null,
+  "allow_personal_mode": false,
+  "max_offline_hours": 24,
+  "enforce_client_dlp": true,
+  "remote_wipe_on_revoke": true
 }

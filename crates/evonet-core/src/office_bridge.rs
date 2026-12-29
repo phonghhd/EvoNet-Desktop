@@ -14,22 +14,29 @@ use crate::types::{
 };
 use crate::vn_text::clean_vietnamese_document_text;
 use crate::EvoNetCore;
+use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Semaphore};
 
 pub const DEFAULT_OFFICE_BRIDGE_PORT: u16 = 17425;
+const MAX_OFFICE_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 const ADDIN_MANIFEST_XML: &str = include_str!("../../../integrations/office-addin/manifest.xml");
 const ADDIN_TASKPANE_HTML: &str = include_str!("../../../integrations/office-addin/taskpane.html");
 const ADDIN_TASKPANE_JS: &str = include_str!("../../../integrations/office-addin/taskpane.js");
+const ADDIN_ICON_32_PNG: &[u8] = include_bytes!("../../../src-tauri/icons/32x32.png");
+const ADDIN_ICON_64_PNG: &[u8] = include_bytes!("../../../src-tauri/icons/64x64.png");
 
 const ALLOWED_OFFICE_ORIGINS: &[&str] = &[
     "http://127.0.0.1:17425",
     "http://localhost:17425",
+    "https://127.0.0.1:17425",
+    "https://localhost:17425",
     "http://127.0.0.1:1420",
     "http://localhost:1420",
     "https://chat.zalo.me",
@@ -41,13 +48,17 @@ const ALLOWED_OFFICE_ORIGINS: &[&str] = &[
     "https://excel.officeapps.live.com",
 ];
 
+fn is_valid_chromium_extension_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
+}
+
 pub fn is_allowed_office_origin(origin: &str) -> bool {
     let norm = origin.trim().to_ascii_lowercase();
     if norm.is_empty() {
         // Native non-browser HTTP clients (Rust/Word Desktop/curl) omit Origin; Host + constant-time Token still enforced.
         return true;
     }
-    // Reject opaque sandboxed iframe "null" origins and untrusted wildcard browser extensions!
+    // Reject opaque sandboxed iframe "null" origins!
     if norm == "null" {
         return false;
     }
@@ -61,6 +72,24 @@ pub fn is_allowed_office_origin(origin: &str) -> bool {
             return true;
         }
     }
+    // Allow configured or structurally valid Chromium extension IDs (`chrome-extension://<32 chars a..p>`)
+    // used by the EvoNet Zalo Work MV3 background service worker; reject arbitrary/wildcard strings!
+    if let Some(ext_id) = norm.strip_prefix("chrome-extension://") {
+        if !is_valid_chromium_extension_id(ext_id) {
+            return false;
+        }
+        if let Ok(allowed_exts) = std::env::var("EVONET_OFFICE_ALLOWED_EXTENSIONS") {
+            let list: Vec<&str> = allowed_exts
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !list.is_empty() {
+                return list.iter().any(|id| id.eq_ignore_ascii_case(ext_id));
+            }
+        }
+        return true;
+    }
     ALLOWED_OFFICE_ORIGINS
         .iter()
         .any(|o| o.eq_ignore_ascii_case(&norm))
@@ -69,7 +98,8 @@ pub fn is_allowed_office_origin(origin: &str) -> bool {
 fn is_allowed_loopback_host(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
     if h.is_empty() {
-        return true;
+        // Reject missing/empty Host header (RFC 9110 + DNS rebinding protection)
+        return false;
     }
     let host_only = h
         .strip_prefix('[')
@@ -171,8 +201,14 @@ pub async fn process_office_transform(
             .collect()
     };
 
-    // 1. Decree 13 Edge DLP scan & mask (mandatory in Enterprise mode or when `mask_pii` is true)
+    // 1. Enforce Enterprise Offline TTL before processing any corporate document!
     let is_ent = core.current_mode() == AppMode::Enterprise;
+    if is_ent {
+        core.enforce_enterprise_offline_ttl()
+            .map_err(|e| e.to_string())?;
+    }
+
+    // 2. Decree 13 Edge DLP scan & mask (mandatory in Enterprise mode or when `mask_pii` is true)
     let should_mask = req.mask_pii || is_ent || req.action == "kiem_tra_nd13";
     let dlp_res = core.dlp.scan_and_mask(&clean_input, false);
     if is_ent && dlp_res.action == "block" {
@@ -181,18 +217,23 @@ pub async fn process_office_transform(
                 .to_string(),
         );
     }
-    let (working_text, dlp_masked, dlp_matches) = if should_mask && dlp_res.total_matches > 0 {
+    // Honestly report `dlp_masked = true` ONLY when text was actually masked (NOT when action is "warn"!)
+    let actually_masked = should_mask
+        && dlp_res.total_matches > 0
+        && dlp_res.action != "warn"
+        && dlp_res.sanitized_text != clean_input;
+    let (working_text, dlp_masked, dlp_matches) = if actually_masked {
         (dlp_res.sanitized_text.clone(), true, dlp_res.total_matches)
     } else {
         (clean_input.clone(), false, dlp_res.total_matches)
     };
 
-    let working_paras: Vec<String> = if should_mask && dlp_res.total_matches > 0 {
+    let working_paras: Vec<String> = if actually_masked {
         input_paras
             .iter()
             .map(|p| {
                 let r = core.dlp.scan_and_mask(p, false);
-                if r.total_matches > 0 {
+                if r.total_matches > 0 && r.action != "warn" {
                     r.sanitized_text
                 } else {
                     p.clone()
@@ -203,7 +244,7 @@ pub async fn process_office_transform(
         input_paras.clone()
     };
 
-    // 2. Instant Legal Risk Audit when working on Word contracts
+    // 3. Instant Legal Risk Audit when working on Word contracts
     let legal_alerts: Vec<LegalRiskAlert> =
         if req.app == "word" || req.action == "hop_dong_sua_dieu_khoan" {
             crate::solutions::review_contract_offline(&clean_input, "tu_dong").alerts
@@ -224,7 +265,8 @@ pub async fn process_office_transform(
             preserved_paragraph_count: true,
             dlp_masked,
             dlp_matches,
-            pqc_e2ee: is_ent && core.state_summary().pqc.enterprise_pqc_e2ee_active,
+            // Pure-local DLP runs on-device without PQC KEM tunnel
+            pqc_e2ee: false,
             legal_alerts,
         });
     }
@@ -288,7 +330,8 @@ pub async fn process_office_transform(
                 reply,
                 "evonet-studio-enterprise".to_string(),
                 "enterprise".to_string(),
-                core.state_summary().pqc.enterprise_pqc_e2ee_active,
+                // `/api/chat/stream` runs over TLS, not ML-KEM-768 E2EE tunnel — report honestly!
+                false,
             ),
             Err(crate::enterprise::EnterpriseError::RemoteWipeTriggered) => {
                 let _ = core.perform_remote_wipe();
@@ -409,20 +452,130 @@ fn parse_tagged_paragraphs(output: &str, expected: usize) -> Option<Vec<String>>
     Some(out)
 }
 
-/// Spawn the secure loopback-only HTTP/1.1 Office Bridge (`127.0.0.1:<port>`) in the background.
-/// Returns the bound local `SocketAddr` on success (fails gracefully if port is already bound).
-pub async fn spawn_office_bridge_server(
+/// Resolve local HTTPS certificate & private key paths for the Office Bridge.
+///
+/// Search order:
+/// 1. `EVONET_OFFICE_TLS_CERT` + `EVONET_OFFICE_TLS_KEY` (when both point to existing files)
+/// 2. `<data_root>/certs/office-bridge.crt` + `<data_root>/certs/office-bridge.key`
+/// 3. `None` (plaintext HTTP loopback fallback)
+pub fn resolve_office_tls_paths(data_root: &Path) -> Option<(PathBuf, PathBuf)> {
+    if let (Ok(cert_env), Ok(key_env)) = (
+        std::env::var("EVONET_OFFICE_TLS_CERT"),
+        std::env::var("EVONET_OFFICE_TLS_KEY"),
+    ) {
+        let cert_p = PathBuf::from(cert_env.trim());
+        let key_p = PathBuf::from(key_env.trim());
+        if cert_p.is_file() && key_p.is_file() {
+            return Some((cert_p, key_p));
+        }
+    }
+    let cert_default = data_root.join("certs").join("office-bridge.crt");
+    let key_default = data_root.join("certs").join("office-bridge.key");
+    if cert_default.is_file() && key_default.is_file() {
+        return Some((cert_default, key_default));
+    }
+    None
+}
+
+#[derive(Debug)]
+struct OfficeTlsCryptoBackend;
+
+impl rustls::crypto::SecureRandom for OfficeTlsCryptoBackend {
+    fn fill(&self, buf: &mut [u8]) -> Result<(), rustls::crypto::GetRandomFailed> {
+        rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, buf)
+            .map_err(|_| rustls::crypto::GetRandomFailed)
+    }
+}
+
+impl rustls::crypto::KeyProvider for OfficeTlsCryptoBackend {
+    fn load_private_key(
+        &self,
+        key_der: PrivateKeyDer<'static>,
+    ) -> Result<Arc<dyn rustls::sign::SigningKey>, rustls::Error> {
+        rustls::crypto::ring::sign::any_supported_type(&key_der)
+    }
+}
+
+fn office_tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::CryptoProvider {
+        cipher_suites: rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec(),
+        kx_groups: rustls::crypto::ring::DEFAULT_KX_GROUPS.to_vec(),
+        signature_verification_algorithms: rustls::crypto::WebPkiSupportedAlgorithms {
+            all: &[],
+            mapping: &[],
+        },
+        secure_random: &OfficeTlsCryptoBackend,
+        key_provider: &OfficeTlsCryptoBackend,
+    })
+}
+
+/// Build a fail-closed `tokio_rustls::TlsAcceptor` from PEM certificate chain and private key files.
+pub fn load_office_tls_acceptor(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<tokio_rustls::TlsAcceptor, String> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+        .map_err(|e| format!("Không mở được chứng chỉ TLS '{}': {}", cert_path.display(), e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Chứng chỉ TLS '{}' không hợp lệ: {}", cert_path.display(), e))?;
+    if certs.is_empty() {
+        return Err(format!(
+            "Không tìm thấy chứng chỉ X.509 hợp lệ trong '{}'.",
+            cert_path.display()
+        ));
+    }
+    let key = PrivateKeyDer::from_pem_file(key_path).map_err(|e| {
+        format!(
+            "Không đọc được khóa riêng TLS '{}': {}",
+            key_path.display(),
+            e
+        )
+    })?;
+    let mut server_cfg = rustls::ServerConfig::builder_with_provider(office_tls_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("Lỗi cấu hình phiên bản TLS: {}", e))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("Cặp chứng chỉ/khóa TLS không khớp hoặc không hợp lệ: {}", e))?;
+    server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
+/// Spawn the secure loopback-only HTTP/1.1 or HTTPS (TLS) Office Bridge (`127.0.0.1:<port>`) in the background.
+///
+/// Fail-closed TLS behavior: when `tls_paths` is `Some(...)`, invalid/unreadable certificates fail
+/// immediately and NEVER silently downgrade to plaintext HTTP.
+pub async fn spawn_office_bridge_server_with_tls(
     core: Arc<EvoNetCore>,
     port: u16,
+    tls_paths: Option<(PathBuf, PathBuf)>,
 ) -> Result<std::net::SocketAddr, String> {
+    let tls_setup = match tls_paths {
+        Some((cert_path, key_path)) => {
+            let acceptor = load_office_tls_acceptor(&cert_path, &key_path)?;
+            Some((acceptor, cert_path))
+        }
+        None => None,
+    };
+
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|e| format!("Không mở được cổng Office Bridge 127.0.0.1:{}: {}", port, e))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    core.set_office_bridge_running(true, addr.port());
+    if let Some((_, ref cert_path)) = tls_setup {
+        core.set_office_bridge_runtime(
+            true,
+            addr.port(),
+            true,
+            Some(cert_path.display().to_string()),
+        );
+    } else {
+        core.set_office_bridge_runtime(true, addr.port(), false, None);
+    }
 
     let core_bg = Arc::clone(&core);
     let sem = Arc::new(Semaphore::new(32));
+    let tls_acceptor = tls_setup.map(|(acc, _)| acc);
     tokio::spawn(async move {
         while let Ok((stream, _peer)) = listener.accept().await {
             let Ok(permit) = sem.clone().try_acquire_owned() else {
@@ -430,16 +583,46 @@ pub async fn spawn_office_bridge_server(
                 continue;
             };
             let c = Arc::clone(&core_bg);
+            let acc = tls_acceptor.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ = tokio::time::timeout(Duration::from_secs(60), handle_office_http_conn(stream, c)).await;
+                if let Some(acceptor) = acc {
+                    if let Ok(Ok(tls_stream)) =
+                        tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await
+                    {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(60),
+                            handle_office_http_conn(tls_stream, c),
+                        )
+                        .await;
+                    }
+                } else {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(60),
+                        handle_office_http_conn(stream, c),
+                    )
+                    .await;
+                }
             });
         }
     });
     Ok(addr)
 }
 
-async fn handle_office_http_conn(mut stream: TcpStream, core: Arc<EvoNetCore>) -> Result<(), String> {
+/// Spawn the secure loopback-only Office Bridge (`127.0.0.1:<port>`), auto-enabling HTTPS TLS
+/// when certificates are provisioned in `<data_root>/certs/office-bridge.{crt,key}` or env vars.
+pub async fn spawn_office_bridge_server(
+    core: Arc<EvoNetCore>,
+    port: u16,
+) -> Result<std::net::SocketAddr, String> {
+    let tls_paths = resolve_office_tls_paths(core.data_root());
+    spawn_office_bridge_server_with_tls(core, port, tls_paths).await
+}
+
+async fn handle_office_http_conn<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    core: Arc<EvoNetCore>,
+) -> Result<(), String> {
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
     let header_end;
@@ -505,32 +688,64 @@ async fn handle_office_http_conn(mut stream: TcpStream, core: Arc<EvoNetCore>) -
 
     if method == "OPTIONS" {
         let resp = format!(
-            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-EvoNet-Office-Token\r\nAccess-Control-Max-Age: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-EvoNet-Office-Token\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\nAccess-Control-Max-Age: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             cors_origin
         );
         stream.write_all(resp.as_bytes()).await.map_err(|e| e.to_string())?;
         return Ok(());
     }
 
-    // Read remaining request body up to 2 MB
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
-        .min(2 * 1024 * 1024);
+    // Read remaining request body strictly bounded to 2 MB (return 413 Payload Too Large if exceeded!)
+    let content_len: usize = match headers.get("content-length") {
+        Some(v) => match v.trim().parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => {
+                return write_http_json(
+                    &mut stream,
+                    400,
+                    cors_origin,
+                    &serde_json::json!({ "error": "Invalid Content-Length header" }),
+                )
+                .await;
+            }
+        },
+        None => 0,
+    };
+    if content_len > MAX_OFFICE_BODY_BYTES || buf.len().saturating_sub(header_end) > MAX_OFFICE_BODY_BYTES {
+        return write_http_json(
+            &mut stream,
+            413,
+            cors_origin,
+            &serde_json::json!({ "error": "Payload Too Large: nội dung vượt quá giới hạn tối đa 2 MB." }),
+        )
+        .await;
+    }
     let mut body = buf[header_end..].to_vec();
     while body.len() < content_len {
-        let n = stream.read(&mut tmp).await.map_err(|e| e.to_string())?;
+        let n = tokio::time::timeout(Duration::from_secs(15), stream.read(&mut tmp))
+            .await
+            .map_err(|_| "Timeout reading HTTP body".to_string())?
+            .map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
         body.extend_from_slice(&tmp[..n]);
+        if body.len() > MAX_OFFICE_BODY_BYTES {
+            return write_http_json(
+                &mut stream,
+                413,
+                cors_origin,
+                &serde_json::json!({ "error": "Payload Too Large: nội dung vượt quá giới hạn tối đa 2 MB." }),
+            )
+            .await;
+        }
     }
     body.truncate(content_len);
 
     // Public static Office Add-in assets + health check
     if method == "GET" && path == "/v1/office/health" {
         let st = core.state_summary();
+        let bridge_st = core.office_bridge_status();
         return write_http_json(
             &mut stream,
             200,
@@ -541,6 +756,7 @@ async fn handle_office_http_conn(mut stream: TcpStream, core: Arc<EvoNetCore>) -
                 "mode": st.mode,
                 "dlp_enabled": st.dlp_enabled,
                 "pqc_active": st.pqc.enterprise_pqc_e2ee_active,
+                "tls_enabled": bridge_st.tls_enabled,
                 "requires_token": true,
             }),
         )
@@ -554,6 +770,12 @@ async fn handle_office_http_conn(mut stream: TcpStream, core: Arc<EvoNetCore>) -
     }
     if method == "GET" && path == "/addin/manifest.xml" {
         return write_http_raw(&mut stream, 200, "application/xml; charset=utf-8", cors_origin, ADDIN_MANIFEST_XML.as_bytes()).await;
+    }
+    if method == "GET" && path == "/addin/icon-32.png" {
+        return write_http_raw(&mut stream, 200, "image/png", cors_origin, ADDIN_ICON_32_PNG).await;
+    }
+    if method == "GET" && path == "/addin/icon-64.png" {
+        return write_http_raw(&mut stream, 200, "image/png", cors_origin, ADDIN_ICON_64_PNG).await;
     }
 
     // All /v1/office/* routes require strict constant-time X-EvoNet-Office-Token
@@ -570,6 +792,19 @@ async fn handle_office_http_conn(mut stream: TcpStream, core: Arc<EvoNetCore>) -
             &serde_json::json!({ "error": "Thiếu hoặc sai X-EvoNet-Office-Token. Hãy sao chép mã từ EvoNet Desktop → Cài đặt." }),
         )
         .await;
+    }
+
+    // Enforce Enterprise offline TTL across authenticated Office Bridge endpoints
+    if core.current_mode() == AppMode::Enterprise {
+        if let Err(e) = core.enforce_enterprise_offline_ttl() {
+            return write_http_json(
+                &mut stream,
+                403,
+                cors_origin,
+                &serde_json::json!({ "error": e.to_string(), "remote_wipe": true }),
+            )
+            .await;
+        }
     }
 
     match (method.as_str(), path) {
@@ -616,8 +851,8 @@ async fn handle_office_http_conn(mut stream: TcpStream, core: Arc<EvoNetCore>) -
     }
 }
 
-async fn write_http_json(
-    stream: &mut TcpStream,
+async fn write_http_json<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     status: u16,
     cors_origin: &str,
     val: &serde_json::Value,
@@ -626,8 +861,8 @@ async fn write_http_json(
     write_http_raw(stream, status, "application/json; charset=utf-8", cors_origin, &payload).await
 }
 
-async fn write_http_raw(
-    stream: &mut TcpStream,
+async fn write_http_raw<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     status: u16,
     content_type: &str,
     cors_origin: &str,
@@ -639,6 +874,7 @@ async fn write_http_raw(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         _ => "Error",
     };
@@ -668,6 +904,7 @@ async fn write_http_raw(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+    use tokio::net::TcpStream;
 
     #[tokio::test]
     async fn test_office_bridge_security_dlp_legal_and_format_preservation() {
@@ -760,5 +997,252 @@ mod tests {
             .await
             .unwrap();
         assert!(html.contains("EvoNet Copilot"));
+
+        // 7. OPTIONS preflight returns Access-Control-Allow-Private-Network: true & allows valid 32-char [a-p] chrome-extension ID
+        let valid_ext_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        assert!(is_allowed_office_origin(valid_ext_origin));
+        assert!(!is_allowed_office_origin("chrome-extension://malicious-ext-id"));
+        let pna_resp = client
+            .request(reqwest::Method::OPTIONS, format!("{}/v1/office/transform", base))
+            .header("Origin", valid_ext_origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pna_resp.status().as_u16(), 204);
+        assert_eq!(
+            pna_resp
+                .headers()
+                .get("access-control-allow-private-network")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        // 8. Body > 2 MB MUST return 413 Payload Too Large (never silent truncation!)
+        let mut raw_sock = TcpStream::connect(addr).await.unwrap();
+        let oversized_hdr = format!(
+            "POST /v1/office/dlp-check HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-EvoNet-Office-Token: {}\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            tok,
+            3 * 1024 * 1024
+        );
+        raw_sock.write_all(oversized_hdr.as_bytes()).await.unwrap();
+        let mut resp_buf = [0u8; 512];
+        let n = raw_sock.read(&mut resp_buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(resp_str.contains("413 Payload Too Large"), "Expected 413, got: {}", resp_str);
+
+        // 9. Missing Host header MUST be rejected with 403 Forbidden
+        let mut raw_no_host = TcpStream::connect(addr).await.unwrap();
+        raw_no_host
+            .write_all(b"GET /v1/office/health HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut nh_buf = [0u8; 512];
+        let nn = raw_no_host.read(&mut nh_buf).await.unwrap();
+        let nh_str = String::from_utf8_lossy(&nh_buf[..nn]);
+        assert!(nh_str.contains("403 Forbidden"), "Missing Host must return 403, got: {}", nh_str);
+
+        // 10. DLP `warn` policy MUST honestly report `dlp_masked == false` (never claim masked when unmasked!)
+        let warn_pol = crate::types::DlpPolicy {
+            default_action: "warn".to_string(),
+            ..Default::default()
+        };
+        core.dlp.update_policy(warn_pol);
+        let warn_res: serde_json::Value = client
+            .post(format!("{}/v1/office/transform", base))
+            .header("X-EvoNet-Office-Token", &tok)
+            .json(&serde_json::json!({
+                "app": "zalo_work",
+                "action": "kiem_tra_nd13",
+                "text": "CCCD 001092012345",
+                "mask_pii": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(warn_res["dlp_masked"], false, "warn policy must NOT falsely report dlp_masked=true");
+        assert_eq!(warn_res["pqc_e2ee"], false, "must honestly report pqc_e2ee=false");
+        assert!(warn_res["dlp_matches"].as_u64().unwrap() >= 1);
+    }
+
+    #[tokio::test]
+    async fn test_office_bridge_real_https_tls_health_and_dlp_transform() {
+        let tmp = TempDir::new().unwrap();
+        let certs_dir = tmp.path().join("certs");
+        std::fs::create_dir_all(&certs_dir).unwrap();
+        let cert_path = certs_dir.join("office-bridge.crt");
+        let key_path = certs_dir.join("office-bridge.key");
+        let ca_cert_path = certs_dir.join("office-bridge-ca.crt");
+        let ca_key_path = certs_dir.join("office-bridge-ca.key");
+        let csr_path = certs_dir.join("office-bridge.csr");
+        let ext_path = certs_dir.join("office-bridge.ext");
+
+        // Generate an ephemeral local Root CA (CA:TRUE) + leaf server cert (CA:FALSE, SAN IP:127.0.0.1,DNS:localhost)
+        // per RFC 5280 / rustls-webpki requirements.
+        let ca_status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=EvoNet Desktop Test Root CA/O=EvoNet AI",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE,pathlen:0",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
+                "-keyout",
+            ])
+            .arg(&ca_key_path)
+            .arg("-out")
+            .arg(&ca_cert_path)
+            .status()
+            .expect("openssl CLI must be installed to run TLS test");
+        assert!(ca_status.success(), "openssl test Root CA generation failed");
+
+        let csr_status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-subj",
+                "/CN=127.0.0.1/O=EvoNet Desktop Local Office Bridge",
+                "-keyout",
+            ])
+            .arg(&key_path)
+            .arg("-out")
+            .arg(&csr_path)
+            .status()
+            .expect("openssl CSR generation must execute");
+        assert!(csr_status.success(), "openssl leaf CSR generation failed");
+
+        std::fs::write(
+            &ext_path,
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n",
+        )
+        .unwrap();
+
+        let sign_status = std::process::Command::new("openssl")
+            .args(["x509", "-req", "-days", "2", "-CAcreateserial", "-in"])
+            .arg(&csr_path)
+            .arg("-CA")
+            .arg(&ca_cert_path)
+            .arg("-CAkey")
+            .arg(&ca_key_path)
+            .arg("-extfile")
+            .arg(&ext_path)
+            .arg("-out")
+            .arg(&cert_path)
+            .status()
+            .expect("openssl leaf cert signing must execute");
+        assert!(sign_status.success(), "openssl leaf cert signing failed");
+
+        // 1. Auto-discovery finds <data_root>/certs/office-bridge.{crt,key}
+        let resolved = resolve_office_tls_paths(tmp.path());
+        assert_eq!(resolved, Some((cert_path.clone(), key_path.clone())));
+
+        let core = Arc::new(EvoNetCore::new(Some(tmp.path().to_path_buf())).unwrap());
+        let addr = spawn_office_bridge_server_with_tls(
+            Arc::clone(&core),
+            0,
+            Some((cert_path.clone(), key_path.clone())),
+        )
+        .await
+        .expect("HTTPS TLS Office Bridge must bind cleanly");
+
+        // 2. OfficeBridgeStatus reports https:// URLs and tls_enabled=true
+        let st = core.office_bridge_status();
+        assert!(st.running);
+        assert!(st.tls_enabled);
+        assert_eq!(st.bind_url, format!("https://127.0.0.1:{}", addr.port()));
+        assert!(st.taskpane_url.starts_with("https://127.0.0.1:"));
+        assert!(st.manifest_url.starts_with("https://127.0.0.1:"));
+        assert_eq!(st.tls_cert_path.as_deref(), Some(cert_path.to_string_lossy().as_ref()));
+
+        // 3. Real TLS client trusting the generated local Root CA cert
+        let ca_pem = std::fs::read(&ca_cert_path).unwrap();
+        let root_cert = reqwest::Certificate::from_pem(&ca_pem).unwrap();
+        let tls_client = reqwest::Client::builder()
+            .add_root_certificate(root_cert)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let https_base = format!("https://127.0.0.1:{}", addr.port());
+
+        // 4. GET /v1/office/health over real TLS -> 200 OK + tls_enabled=true
+        let health_resp = tls_client
+            .get(format!("{}/v1/office/health", https_base))
+            .send()
+            .await
+            .expect("HTTPS GET /v1/office/health must succeed");
+        assert_eq!(health_resp.status().as_u16(), 200);
+        let health_json: serde_json::Value = health_resp.json().await.unwrap();
+        assert_eq!(health_json["service"], "evonet-desktop-office-bridge");
+        assert_eq!(health_json["tls_enabled"], true);
+
+        // 5. POST /v1/office/transform (kiem_tra_nd13 + PII + X-EvoNet-Office-Token) over real TLS
+        let tok = core.office_bridge_token();
+        let tr_resp = tls_client
+            .post(format!("{}/v1/office/transform", https_base))
+            .header("Origin", "https://word-edit.officeapps.live.com")
+            .header("X-EvoNet-Office-Token", &tok)
+            .json(&serde_json::json!({
+                "app": "word",
+                "action": "kiem_tra_nd13",
+                "text": "Hợp đồng khách hàng Nguyễn Văn An\nCCCD: 001092012345, SĐT: 0912345678",
+                "paragraphs": [
+                    "Hợp đồng khách hàng Nguyễn Văn An",
+                    "CCCD: 001092012345, SĐT: 0912345678"
+                ],
+                "preserve_formatting": true,
+                "mask_pii": true
+            }))
+            .send()
+            .await
+            .expect("HTTPS POST /v1/office/transform must succeed");
+        assert_eq!(tr_resp.status().as_u16(), 200);
+        let tr_json: serde_json::Value = tr_resp.json().await.unwrap();
+        assert_eq!(tr_json["dlp_masked"], true);
+        assert!(tr_json["dlp_matches"].as_u64().unwrap() >= 2);
+        let out_text = tr_json["result_text"].as_str().unwrap();
+        assert!(!out_text.contains("001092012345"));
+        assert!(!out_text.contains("0912345678"));
+
+        // 6. Fail-closed TLS: plaintext HTTP request to the TLS port MUST fail (never downgrade!)
+        let plain_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let plain_attempt = plain_client
+            .get(format!("http://127.0.0.1:{}/v1/office/health", addr.port()))
+            .send()
+            .await;
+        assert!(
+            plain_attempt.is_err(),
+            "TLS Office Bridge must reject plaintext HTTP (fail-closed)"
+        );
+
+        // 7. Fail-closed TLS config: corrupt cert/key MUST fail immediately instead of downgrading to HTTP
+        let bad_cert = certs_dir.join("bad.crt");
+        let bad_key = certs_dir.join("bad.key");
+        std::fs::write(&bad_cert, b"not-a-pem-cert").unwrap();
+        std::fs::write(&bad_key, b"not-a-pem-key").unwrap();
+        let bad_spawn = spawn_office_bridge_server_with_tls(
+            Arc::clone(&core),
+            0,
+            Some((bad_cert, bad_key)),
+        )
+        .await;
+        assert!(
+            bad_spawn.is_err(),
+            "Invalid TLS cert/key must fail closed and never silently downgrade to HTTP"
+        );
     }
 }

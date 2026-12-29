@@ -7,7 +7,8 @@
 //! 4. Air-Gapped Artifacts Catalog & Download verified with BOTH SHA-256 AND `pqc-hybrid-v4` (`Ed25519 + ML-DSA-65`)!
 //! 5. Vietnamese Specialized Solutions (`legal/review` & `extract`)
 //! 6. Decree 13 DLP + PQC E2EE Sealed DPO Feedback (`POST /api/enterprise/feedback` -> `pqc_e2ee_decrypted == true`)
-//! 7. Sliding Session Refresh (`POST /api/sso/refresh`) & Clean Disconnect + Cryptographic Wipe
+//! 7. Live Edge Vision & Decree 13 Visual PII Shield (`POST /api/vision/analyze` & `POST /api/vision/redact-pii`)
+//! 8. Sliding Session Refresh (`POST /api/sso/refresh`) & Clean Disconnect + Cryptographic Wipe
 //!
 //! Runs automatically when `EVONET_LIVE_STUDIO_URL` is provided in the environment; otherwise skips cleanly.
 
@@ -17,12 +18,63 @@ use evonet_core::{
 };
 use tempfile::TempDir;
 
+/// Build a valid 24-bit uncompressed RGB BMP (160x120) on a clean white page containing
+/// a vivid red corporate seal and a blue ink signature stroke (zero extra crate dependencies).
+fn build_contract_sample_bmp() -> Vec<u8> {
+    let w: u32 = 160;
+    let h: u32 = 120;
+    let row_bytes = (w * 3) as usize; // 480, already 4-byte aligned
+    let pixel_bytes = row_bytes * (h as usize);
+    let file_size = 54 + pixel_bytes as u32;
+    let mut out = Vec::with_capacity(file_size as usize);
+
+    // BITMAPFILEHEADER (14 bytes)
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+
+    // BITMAPINFOHEADER (40 bytes)
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes()); // bottom-up
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    for row in 0..h {
+        let y = h - 1 - row;
+        for x in 0..w {
+            let (r, g, b): (u8, u8, u8) =
+                if (18..=68).contains(&x) && (45..=95).contains(&y) {
+                    // Vivid crimson red stamp block
+                    (220, 24, 32)
+                } else if (92..=144).contains(&x) && (55..=90).contains(&y) {
+                    // Vivid blue ink signature block
+                    (16, 62, 224)
+                } else {
+                    // Clean white paper
+                    (252, 252, 252)
+                };
+            // BMP pixel order is BGR
+            out.push(b);
+            out.push(g);
+            out.push(r);
+        }
+    }
+    out
+}
+
 #[tokio::test]
+#[ignore = "Requires live EvoNet-Studio Enterprise server via EVONET_LIVE_STUDIO_URL"]
 async fn test_live_evonet_studio_enterprise_contract() {
-    let Ok(studio_url) = std::env::var("EVONET_LIVE_STUDIO_URL") else {
-        eprintln!("Skipping live contract test (set EVONET_LIVE_STUDIO_URL to execute against a live EvoNet-Studio Enterprise server).");
-        return;
-    };
+    let studio_url = std::env::var("EVONET_LIVE_STUDIO_URL")
+        .expect("EVONET_LIVE_STUDIO_URL must be set to run live contract test");
     let username = std::env::var("EVONET_LIVE_STUDIO_USER").unwrap_or_else(|_| "admin@evonet.vn".to_string());
     let password = std::env::var("EVONET_LIVE_STUDIO_PASS").unwrap_or_else(|_| "AdminPassword123!".to_string());
 
@@ -124,11 +176,36 @@ async fn test_live_evonet_studio_enterprise_contract() {
         "DPO feedback MUST be end-to-end encrypted via X25519 + ML-KEM-768 and decrypted by Python Studio"
     );
 
-    // 7. Sliding Session Refresh (`POST /api/sso/refresh`)
+    // 7. Live Edge Vision & Decree 13 Visual PII Shield (`POST /api/vision/analyze` & `/api/vision/redact-pii`)
+    let sample_bmp_path = tmp.path().join("hop_dong_mau.bmp");
+    std::fs::write(&sample_bmp_path, build_contract_sample_bmp()).unwrap();
+
+    let vis_ana = core
+        .vision_analyze_document(&sample_bmp_path, false, true)
+        .await
+        .unwrap();
+    assert_eq!(vis_ana["co_dau_do"], serde_json::json!(true), "Live Vision must detect red stamp: {}", vis_ana);
+    assert_eq!(vis_ana["co_chu_ky_xanh"], serde_json::json!(true), "Live Vision must detect blue signature: {}", vis_ana);
+
+    let vis_red = core
+        .vision_redact_image_pii(&sample_bmp_path, true, true, true, false, "pixelate")
+        .await
+        .unwrap();
+    assert!(
+        vis_red["bao_cao"]["tong_so_vung_da_che"].as_u64().unwrap_or(0) >= 2,
+        "Live Decree 13 Visual PII Shield must redact red stamp & blue signature: {}",
+        vis_red
+    );
+    assert!(
+        !vis_red["image_png_b64"].as_str().unwrap_or("").is_empty(),
+        "Redacted PNG base64 must be returned"
+    );
+
+    // 8. Sliding Session Refresh (`POST /api/sso/refresh`)
     let refreshed = core.enterprise.refresh_session().await.unwrap();
     assert!(!refreshed.access_token.is_empty());
 
-    // 8. Clean Disconnect & Cryptographic Cache Wipe
+    // 9. Clean Disconnect & Cryptographic Cache Wipe
     let st = core.disconnect_enterprise(true).await.unwrap();
     assert_eq!(st.mode, AppMode::Personal);
     assert!(!st.enterprise_connected);

@@ -52,9 +52,11 @@ pub fn capture_selection_safe(app: &AppHandle) -> String {
     std::thread::sleep(Duration::from_millis(95));
     let copied = app.clipboard().read_text().unwrap_or_default();
 
-    // Restore original clipboard immediately after reading selection
+    // Restore original clipboard immediately after reading selection, or clear cleanly instead of leaving sentinel!
     if let Some(orig) = prev_clip {
         let _ = app.clipboard().write_text(orig);
+    } else {
+        let _ = app.clipboard().clear();
     }
 
     if copied == sentinel {
