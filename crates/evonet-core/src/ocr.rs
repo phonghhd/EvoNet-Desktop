@@ -186,7 +186,7 @@ pub fn extract_pdf_page_images(
         .map_err(|e| format!("Không mở được PDF scan để trích xuất ảnh: {}", e))?;
     let mut extracted = Vec::new();
     let mut idx = 0usize;
-    for (_obj_id, obj) in doc.objects.iter() {
+    for obj in doc.objects.values() {
         if extracted.len() >= cap {
             break;
         }
